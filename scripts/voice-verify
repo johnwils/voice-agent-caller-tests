@@ -1,0 +1,1626 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["daily-python==0.37.0"]
+# ///
+"""Place a scripted call to a Pipecat bot over Daily and measure what it does.
+
+Subcommands: launch, doctor, call, join, transcribe, check-logs, cleanup.
+Exit codes: 0 all checks passed, 1 a check or verification failed, 2 usage or
+environment error.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import hashlib
+import json
+import os
+import re
+import secrets
+import shlex
+import shutil
+import signal
+import statistics
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import wave
+from array import array
+from datetime import UTC, datetime
+from pathlib import Path
+
+from daily import CallClient, Daily, EventHandler
+
+API_URL = "https://api.daily.co/v1"
+DEEPGRAM_URL = "https://api.deepgram.com/v1/listen"
+DEEPGRAM_MODEL = "nova-3"
+HTTP_TIMEOUT_S = 20.0
+ROOM_TTL_S = 15 * 60
+ROOM_MAX_PARTICIPANTS = 3
+DEFAULT_BOT_CMD = "uv run --frozen supervise.py -d"
+DEFAULT_READY_TIMEOUT_S = 90.0
+READY_POLL_S = 1.0
+STOP_STEPS = ((signal.SIGINT, 10.0), (signal.SIGTERM, 5.0), (signal.SIGKILL, 3.0))
+
+RATE = 16_000
+CHUNK = RATE // 50
+CHUNK_BYTES = CHUNK * 2
+MIC_NAME = "voice-verify-mic"
+SPEAKER_NAME = "voice-verify-speaker"
+CALLER_NAME = "voice-verify-caller"
+HUMAN_NAME = "Human caller"
+TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+JOIN_TIMEOUT_S = 20.0
+MAX_CALL_S = 110.0
+THRESHOLD_DBFS = -40.0
+THRESHOLD_RMS = 32768 * 10 ** (THRESHOLD_DBFS / 20)
+HANGOVER_S = 0.4
+GAP_PAD_S = 0.1
+REPLY_SILENCE_S = 1.5
+REPLY_TIMEOUT_S = 15.0
+GREETING_LIMIT_S = 5.0
+GREETING_OBSERVE_S = 10.0
+GREETING_SETTLE_S = 6.0
+BARGE_DELAY_S = 1.0
+BARGE_STOP_LIMIT_S = 1.5
+BARGE_SILENCE_MIN_S = 0.5
+BARGE_PAUSE_S = 0.5
+KILL_DELAY_S = 1.0
+RELEASE_LIMIT_S = 5.0
+RELEASE_OBSERVE_S = 120.0
+BOT_DEATH_MAX_CALL_S = MAX_CALL_S + RELEASE_OBSERVE_S
+SPAN_GAP_S = 0.03
+EXIT_WAIT_S = 5.0
+TURN_LOG_SLACK_S = 0.1
+CONTEXT_WORD_MARGIN = 2
+
+TURN_LINES = [
+    "Hi, I'd like to book a table.",
+    "Four.",
+    "Tuesday.",
+    "Seven thirty.",
+    "Yes.",
+]
+BARGE_LINE_1 = (
+    "Please list your opening hours for every day of the week, one day at a time."
+)
+BARGE_LINE_2 = "Wait, stop, hold on one moment please, I need to check something."
+SCENARIOS = ("greeting", "turns", "barge-in", "bot-death")
+
+SECRET_NAME = re.compile(r"KEY|TOKEN|SECRET|PASSWORD", re.IGNORECASE)
+_secrets: set[str] = set()
+
+
+class Failure(Exception):
+    """A verification step failed; the message is shown to the user."""
+
+
+class UsageError(Exception):
+    """Bad arguments or environment; maps to exit code 2."""
+
+
+def redact(text: str) -> str:
+    for value in _secrets:
+        text = text.replace(value, "***")
+    return text
+
+
+def utc_now() -> str:
+    return datetime.now(UTC).strftime(TIME_FORMAT)
+
+
+def read_json(path: Path) -> dict:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def write_json(path: Path, data: dict) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def parse_env_file(path: Path) -> dict[str, str]:
+    values: dict[str, str] = {}
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        line = line.removeprefix("export ")
+        name, sep, value = line.partition("=")
+        if not sep:
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        elif " #" in value:
+            value = value.split(" #", 1)[0].strip()
+        values[name.strip()] = value
+    return values
+
+
+class Env:
+    """Process environment layered over the nearest .env file."""
+
+    def __init__(self, env_file: str | None):
+        self.file_path: Path | None = None
+        self.file_values: dict[str, str] = {}
+        if env_file:
+            path = Path(env_file).expanduser()
+            if not path.is_file():
+                raise UsageError(f"--env-file not found: {path}")
+            self.file_path = path
+        else:
+            self.file_path = self._find_env_file()
+        if self.file_path:
+            self.file_values = parse_env_file(self.file_path)
+        for name, value in self.merged().items():
+            if SECRET_NAME.search(name) and len(value) >= 8:
+                _secrets.add(value)
+
+    @staticmethod
+    def _find_env_file() -> Path | None:
+        for start in (Path.cwd(), Path(__file__).resolve().parent):
+            for folder in (start, *start.parents):
+                candidate = folder / ".env"
+                if candidate.is_file():
+                    return candidate
+        return None
+
+    def merged(self) -> dict[str, str]:
+        return {**self.file_values, **os.environ}
+
+    def get(self, name: str) -> str | None:
+        return self.merged().get(name) or None
+
+    def require(self, names: list[str]) -> None:
+        missing = [n for n in names if not self.get(n)]
+        if missing:
+            where = self.file_path or "no .env file found"
+            raise UsageError(
+                f"missing environment variables: {', '.join(missing)} "
+                f"(set them in the environment or in {where})"
+            )
+
+
+class RestError(Exception):
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+
+
+def http(
+    method: str,
+    url: str,
+    headers: dict[str, str],
+    body: bytes | None = None,
+    timeout: float = HTTP_TIMEOUT_S,
+) -> tuple[int, bytes]:
+    request = urllib.request.Request(url, data=body, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.status, response.read()
+    except urllib.error.HTTPError as err:
+        detail = redact(err.read(300).decode("utf-8", "replace"))
+        raise RestError(
+            err.code, f"{method} {url} -> HTTP {err.code}: {detail}"
+        ) from err
+    except (urllib.error.URLError, TimeoutError, OSError) as err:
+        reason = getattr(err, "reason", err)
+        raise RestError(0, f"{method} {url} failed: {reason}") from err
+
+
+def daily_rest(env: Env, method: str, path: str, body: dict | None = None) -> dict:
+    headers = {
+        "Authorization": f"Bearer {env.get('DAILY_API_KEY')}",
+        "Content-Type": "application/json",
+    }
+    data = json.dumps(body).encode() if body is not None else None
+    _, raw = http(method, API_URL + path, headers, data)
+    return json.loads(raw or b"{}")
+
+
+def room_exists(env: Env, room_name: str) -> bool:
+    try:
+        daily_rest(env, "GET", f"/rooms/{room_name}")
+        return True
+    except RestError as err:
+        if err.status == 404:
+            return False
+        raise
+
+
+def room_presence(env: Env, room_name: str) -> list[dict]:
+    return daily_rest(env, "GET", f"/rooms/{room_name}/presence").get("data", [])
+
+
+def ps_info(pid: int) -> tuple[str, str] | None:
+    """Return (start time, command line) of a live process, else None.
+
+    A zombie counts as dead: macOS refuses signals to it with EPERM.
+    """
+    proc = subprocess.run(
+        ["ps", "-o", "stat=,lstart=,command=", "-p", str(pid)],
+        check=False,
+        capture_output=True,
+        text=True,
+        env={**os.environ, "LC_ALL": "C"},
+    )
+    parts = proc.stdout.strip().split(None, 6)
+    if proc.returncode != 0 or len(parts) < 7 or parts[0].startswith("Z"):
+        return None
+    return " ".join(parts[1:6]), parts[6]
+
+
+def group_alive(pgid: int) -> bool:
+    proc = subprocess.run(
+        ["ps", "-axo", "pgid=,stat="], check=False, capture_output=True, text=True
+    )
+    for line in proc.stdout.splitlines():
+        fields = line.split()
+        if len(fields) == 2 and fields[0] == str(pgid) and fields[1][0] != "Z":
+            return True
+    return False
+
+
+def load_run(run_dir: str) -> tuple[Path, dict]:
+    path = Path(run_dir).expanduser().resolve()
+    run_file = path / "run.json"
+    if not run_file.is_file():
+        raise UsageError(f"no run.json in {path}: run `voice-verify launch` first")
+    return path, read_json(run_file)
+
+
+def log_tail(path: Path, lines: int = 15) -> str:
+    if not path.is_file():
+        return "(no bot.log)"
+    text = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    return redact("\n".join(text[-lines:]))
+
+
+def bot_process_state(run: dict) -> tuple[bool, str]:
+    pid = run.get("bot_pid")
+    info = ps_info(pid) if pid else None
+    if info is None:
+        return False, f"pid {pid} is not running"
+    if info[0] != run.get("bot_ps_lstart"):
+        return False, f"pid {pid} is a different process (started {info[0]})"
+    return True, f"pid {pid} alive, start time matches run.json"
+
+
+def bot_in_presence(run: dict, people: list[dict]) -> dict | None:
+    expected = run.get("bot_participant") or {}
+    for person in people:
+        if person.get("id") == expected.get("id"):
+            return person
+    return None
+
+
+def deepest_bot_py_descendant(run: dict) -> tuple[int, str]:
+    alive, detail = bot_process_state(run)
+    if not alive:
+        raise Failure(f"not killing anything: {detail}")
+    listing = subprocess.run(
+        ["ps", "-axo", "pid=,ppid=,command="],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    children: dict[int, list[tuple[int, str]]] = {}
+    for line in listing.splitlines():
+        fields = line.split(None, 2)
+        if len(fields) == 3:
+            children.setdefault(int(fields[1]), []).append((int(fields[0]), fields[2]))
+    best: tuple[int, str] | None = None
+    best_depth = 0
+    stack = [(run["bot_pid"], 0)]
+    while stack:
+        pid, depth = stack.pop()
+        for child, command in children.get(pid, []):
+            wrapper = Path(command.split(None, 1)[0]).name == "uv"
+            if "bot.py" in command and not wrapper and depth + 1 > best_depth:
+                best, best_depth = (child, command), depth + 1
+            stack.append((child, depth + 1))
+    if best is None:
+        raise Failure(
+            f"no bot.py process below pid {run['bot_pid']}; not killing anything"
+        )
+    return best
+
+
+def stop_bot(run: dict) -> str:
+    pid, pgid = run.get("bot_pid"), run.get("bot_pgid")
+    if not pid:
+        return "no bot pid recorded; nothing to stop"
+    info = ps_info(pid)
+    if info is None:
+        if group_alive(pgid):
+            raise Failure(
+                f"bot leader pid {pid} is gone but process group {pgid} still has "
+                "members; not killing them"
+            )
+        return f"bot pid {pid} already stopped"
+    if info[0] != run.get("bot_ps_lstart"):
+        raise Failure(
+            f"pid {pid} now belongs to another process (started {info[0]}, run "
+            f"started {run.get('bot_ps_lstart')}); not killing it"
+        )
+    for sig, wait_s in STOP_STEPS:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(pgid, sig)
+        deadline = time.monotonic() + wait_s
+        while time.monotonic() < deadline:
+            if ps_info(pid) is None and not group_alive(pgid):
+                return f"bot pid {pid} stopped with {sig.name}"
+            time.sleep(0.2)
+    raise Failure(f"bot pid {pid} survived SIGINT, SIGTERM and SIGKILL")
+
+
+def teardown(env: Env, run_dir: Path, run: dict) -> list[str]:
+    """Stop the recorded bot and delete the room. Returns problems found."""
+    problems: list[str] = []
+    try:
+        print(f"bot: {stop_bot(run)}")
+    except (Failure, OSError) as err:
+        problems.append(str(err))
+        print(f"bot: FAILED {err}")
+    name = run["room_name"]
+    try:
+        try:
+            daily_rest(env, "DELETE", f"/rooms/{name}")
+            print(f"room: deleted {name}")
+        except RestError as err:
+            if err.status != 404:
+                raise
+            print(f"room: {name} not found (already deleted or expired)")
+        if room_exists(env, name):
+            problems.append(f"room {name} still exists after delete")
+            print(f"room: FAILED {name} still exists after delete")
+    except RestError as err:
+        problems.append(str(err))
+        print(f"room: FAILED {err}")
+    if not problems:
+        run["cleaned_up_at"] = utc_now()
+        write_json(run_dir / "run.json", run)
+    return problems
+
+
+def cmd_launch(args: argparse.Namespace, env: Env) -> int:
+    bot_dir = Path(args.bot_dir).expanduser().resolve()
+    if not bot_dir.is_dir():
+        raise UsageError(f"--bot-dir is not a directory: {bot_dir}")
+    run_dir = Path(args.run_dir).expanduser().resolve()
+    if (run_dir / "run.json").exists():
+        raise UsageError(
+            f"{run_dir} already holds a run; use a new --run-dir for each launch"
+        )
+    argv = shlex.split(args.bot_cmd)
+    if not argv or not shutil.which(argv[0], path=env.get("PATH")):
+        raise UsageError(f"bot command not found on PATH: {args.bot_cmd!r}")
+    env.require(["DAILY_API_KEY"])
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    started = time.time()
+    stamp = datetime.fromtimestamp(started, UTC).strftime("%Y%m%dt%H%M%S")
+    room = daily_rest(
+        env,
+        "POST",
+        "/rooms",
+        {
+            "name": f"vv-{stamp}-{secrets.token_hex(3)}",
+            "privacy": "private",
+            "properties": {
+                "exp": int(started) + ROOM_TTL_S,
+                "eject_at_room_exp": True,
+                "max_participants": ROOM_MAX_PARTICIPANTS,
+            },
+        },
+    )
+    run = {
+        "room_name": room["name"],
+        "room_url": room["url"],
+        "room_expires_at": datetime.fromtimestamp(
+            int(started) + ROOM_TTL_S, UTC
+        ).strftime(TIME_FORMAT),
+        "started_at": utc_now(),
+        "bot_dir": str(bot_dir),
+        "bot_command": args.bot_cmd,
+        "bot_pid": None,
+        "bot_pgid": None,
+        "bot_ps_lstart": None,
+        "bot_participant": None,
+    }
+    write_json(run_dir / "run.json", run)
+
+    child_env = {**env.file_values, **os.environ}
+    child_env.update(
+        DAILY_ROOM_URL=room["url"], PYTHONDONTWRITEBYTECODE="1", PYTHONUNBUFFERED="1"
+    )
+    log_path = run_dir / "bot.log"
+    try:
+        with log_path.open("ab") as log:
+            proc = subprocess.Popen(
+                argv,
+                cwd=bot_dir,
+                env=child_env,
+                stdin=subprocess.DEVNULL,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        info = ps_info(proc.pid)
+        run.update(
+            bot_pid=proc.pid,
+            bot_pgid=proc.pid,  # start_new_session makes the bot a group leader
+            bot_ps_lstart=info[0] if info else None,
+        )
+        write_json(run_dir / "run.json", run)
+        deadline = time.monotonic() + args.ready_timeout
+        while True:
+            code = proc.poll()
+            if code is not None:
+                raise Failure(f"bot exited with code {code} before joining the room")
+            people = room_presence(env, room["name"])
+            if people:
+                break
+            if time.monotonic() > deadline:
+                raise Failure(
+                    f"bot not in room presence within {args.ready_timeout:.0f} s"
+                )
+            time.sleep(READY_POLL_S)
+    except (Failure, RestError, OSError) as err:
+        print(f"launch FAILED: {redact(str(err))}", file=sys.stderr)
+        print(f"--- last bot.log lines ---\n{log_tail(log_path)}", file=sys.stderr)
+        print("cleaning up the failed launch:", file=sys.stderr)
+        teardown(env, run_dir, run)
+        return 1
+
+    run["bot_participant"] = {"id": people[0]["id"], "userName": people[0]["userName"]}
+    run["ready_after_s"] = round(time.time() - started, 2)
+    write_json(run_dir / "run.json", run)
+    print(
+        f"launched: room={run['room_name']} pid={run['bot_pid']} "
+        f"bot_participant={run['bot_participant']['userName']!r} "
+        f"ready_after={run['ready_after_s']}s run_dir={run_dir}"
+    )
+    return 0
+
+
+def cmd_doctor(args: argparse.Namespace, env: Env) -> int:
+    _, run = load_run(args.run_dir)
+    failed = 0
+
+    def report(ok: bool, name: str, detail: str) -> None:
+        nonlocal failed
+        failed += not ok
+        print(f"{'PASS' if ok else 'FAIL'}  {name}: {detail}")
+
+    report(
+        not run.get("cleaned_up_at"),
+        "run state",
+        f"cleaned up at {run['cleaned_up_at']}"
+        if run.get("cleaned_up_at")
+        else f"active, room {run['room_name']} expires {run['room_expires_at']}",
+    )
+    names = ["DAILY_API_KEY", "DEEPGRAM_API_KEY"]
+    missing = [n for n in names if not env.get(n)]
+    report(not missing, "env", f"missing {missing}" if missing else f"{names} set")
+
+    alive, detail = bot_process_state(run)
+    report(alive, "bot process", detail)
+
+    try:
+        exists = room_exists(env, run["room_name"])
+        report(
+            exists, "room", f"{run['room_name']} " + ("exists" if exists else "gone")
+        )
+        people = room_presence(env, run["room_name"]) if exists else []
+        person = bot_in_presence(run, people)
+        names_present = [p.get("userName") for p in people]
+        report(
+            person is not None,
+            "bot in room",
+            f"{person['userName']!r} present"
+            if person
+            else f"bot participant not present (present: {names_present})",
+        )
+    except RestError as err:
+        report(False, "daily rest", str(err))
+    return 1 if failed else 0
+
+
+def cmd_cleanup(args: argparse.Namespace, env: Env) -> int:
+    run_dir, run = load_run(args.run_dir)
+    env.require(["DAILY_API_KEY"])
+    problems = teardown(env, run_dir, run)
+    if problems:
+        print(f"cleanup incomplete: {len(problems)} problem(s)", file=sys.stderr)
+        return 1
+    print(f"cleanup done; evidence kept in {run_dir}")
+    return 0
+
+
+def format_time(seconds: float) -> str:
+    return f"{int(seconds // 60):02d}:{seconds % 60:04.1f}"
+
+
+def cmd_transcribe(args: argparse.Namespace, env: Env) -> int:
+    env.require(["DEEPGRAM_API_KEY"])
+    run_dir = Path(args.run_dir).expanduser().resolve()
+    wav_path = run_dir / args.scenario / "bot.wav"
+    if not wav_path.is_file():
+        raise UsageError(f"no bot.wav at {wav_path}: run `voice-verify call` first")
+    query = urllib.parse.urlencode(
+        {
+            "model": DEEPGRAM_MODEL,
+            "smart_format": "true",
+            "punctuate": "true",
+            "utterances": "true",
+        }
+    )
+    _, raw = http(
+        "POST",
+        f"{DEEPGRAM_URL}?{query}",
+        {
+            "Authorization": f"Token {env.get('DEEPGRAM_API_KEY')}",
+            "Content-Type": "audio/wav",
+        },
+        wav_path.read_bytes(),
+        timeout=120.0,
+    )
+    results = json.loads(raw)["results"]
+    utterances = results.get("utterances") or []
+    if utterances:
+        lines = [
+            f"[{format_time(u['start'])}-{format_time(u['end'])}] {u['transcript']}"
+            for u in utterances
+        ]
+    else:
+        alt = results["channels"][0]["alternatives"][0]["transcript"].strip()
+        lines = [alt] if alt else ["(no speech detected)"]
+    out = wav_path.with_name("transcript.txt")
+    out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print(f"wrote {out}")
+    print("\n".join(lines))
+    return 0
+
+
+def prepare_line(run_dir: Path, text: str) -> bytes:
+    """Return 16 kHz mono 16-bit PCM for a caller line, cached under lines/."""
+    for tool in ("say", "ffmpeg"):
+        if not shutil.which(tool):
+            raise UsageError(f"{tool} not found on PATH (macOS say and ffmpeg needed)")
+    folder = run_dir / "lines"
+    folder.mkdir(exist_ok=True)
+    digest = hashlib.sha1(f"{RATE}|{text}".encode()).hexdigest()[:8]
+    slug = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:32]
+    wav_path = folder / f"{slug}-{digest}.wav"
+    if not wav_path.exists():
+        aiff = wav_path.with_suffix(".aiff")
+        subprocess.run(["say", "-o", str(aiff), text], check=True, timeout=60)
+        subprocess.run(
+            [
+                *("ffmpeg", "-loglevel", "error", "-y", "-i", str(aiff)),
+                *("-ar", str(RATE), "-ac", "1", "-c:a", "pcm_s16le", str(wav_path)),
+            ],
+            check=True,
+            timeout=60,
+        )
+        aiff.unlink()
+    with wave.open(str(wav_path)) as wav:
+        if (wav.getframerate(), wav.getnchannels(), wav.getsampwidth()) != (RATE, 1, 2):
+            raise Failure(f"{wav_path} is not {RATE} Hz mono 16-bit")
+        return wav.readframes(wav.getnframes())
+
+
+class CallAborted(Exception):
+    pass
+
+
+class Session(EventHandler):
+    """One caller connection: virtual mic writer, virtual speaker reader, events."""
+
+    def __init__(
+        self, scenario_dir: Path, expected_bot_id: str | None, max_call_s: float
+    ):
+        super().__init__()
+        self.t0 = time.monotonic()
+        self.max_call_s = max_call_s
+        self.events: list[dict] = []
+        self.leaving = False
+        self.cv = threading.Condition()
+        self.events_fh = (scenario_dir / "events.jsonl").open("w", encoding="utf-8")
+        self.expected_bot_id = expected_bot_id
+        self.pcm = bytearray()
+        self.chunk_end = 0.0
+        self.last_loud_end: float | None = None
+        self.speaking = False
+        self.segments: list[list[float | None]] = []
+        self.loud_chunks: list[tuple[float, float]] = []
+        self.plays: list[dict] = []
+        self.joined_t = 0.0
+        self.bot_seen = False
+        self.fatal: str | None = None
+        self.stopping = threading.Event()
+        self.pending: dict | None = None
+        self.client: CallClient | None = None
+        self.mic = None
+        self.speaker = None
+        self.threads: list[threading.Thread] = []
+
+    def now(self) -> float:
+        return time.monotonic() - self.t0
+
+    def emit(self, event: str, t: float | None = None, **fields) -> float:
+        with self.cv:
+            stamp = round(self.now() if t is None else t, 4)
+            record = {"t": stamp, "event": event, **fields}
+            self.events.append(record)
+            self.events_fh.write(json.dumps(record) + "\n")
+            self.events_fh.flush()
+            self.cv.notify_all()
+        return stamp
+
+    def first_event(self, name: str, since: float, where=None) -> dict | None:
+        with self.cv:
+            return next(
+                (
+                    e
+                    for e in self.events
+                    if e["event"] == name
+                    and e["t"] >= since
+                    and (not where or where(e))
+                ),
+                None,
+            )
+
+    def on_call_state_updated(self, state):
+        self.emit("call_state", state=state, self_initiated=self.leaving)
+
+    def on_participant_joined(self, participant):
+        info = participant.get("info", {})
+        if info.get("isLocal") or self.bot_seen:
+            return
+        self.bot_seen = True
+        self.emit(
+            "bot_participant_seen",
+            participant_id=participant["id"],
+            user_name=info.get("userName"),
+            matches_run=self.expected_bot_id in (None, participant["id"]),
+        )
+
+    def on_participant_left(self, participant, reason):
+        if not participant.get("info", {}).get("isLocal"):
+            self.emit(
+                "remote_participant_left",
+                participant_id=participant["id"],
+                reason=reason,
+            )
+
+    def on_error(self, message):
+        self.emit("daily_error", message=redact(str(message)))
+
+    def join(self, room_url: str, token: str) -> None:
+        self.mic = Daily.create_microphone_device(MIC_NAME, RATE, 1)
+        self.speaker = Daily.create_speaker_device(SPEAKER_NAME, RATE, 1)
+        Daily.select_speaker_device(SPEAKER_NAME)
+        self.client = CallClient(self)
+        self.client.update_subscription_profiles(
+            {"base": {"camera": "unsubscribed", "microphone": "subscribed"}}
+        )
+        self.client.set_user_name(CALLER_NAME)
+        done = threading.Event()
+        outcome: dict = {}
+
+        def on_joined(data, error):
+            outcome["error"] = error
+            done.set()
+
+        self.client.join(
+            room_url,
+            token,
+            client_settings={
+                "inputs": {
+                    "camera": False,
+                    "microphone": {
+                        "isEnabled": True,
+                        "settings": {"deviceId": MIC_NAME},
+                    },
+                },
+                "publishing": {"microphone": {"isPublishing": True}},
+            },
+            completion=on_joined,
+        )
+        if not done.wait(JOIN_TIMEOUT_S):
+            raise Failure(f"caller did not join within {JOIN_TIMEOUT_S:.0f} s")
+        if outcome["error"]:
+            raise Failure(f"caller join failed: {redact(str(outcome['error']))}")
+        self.joined_t = self.emit("caller_joined")
+        for name in self.client.participants():
+            if name != "local" and not self.bot_seen:
+                self.on_participant_joined(self.client.participants()[name])
+        for target in (self._read_loop, self._write_loop):
+            thread = threading.Thread(target=self._guard, args=(target,), daemon=True)
+            thread.start()
+            self.threads.append(thread)
+
+    def _guard(self, target) -> None:
+        try:
+            target()
+        except Exception as err:  # noqa: BLE001 - surface any thread crash to main
+            with self.cv:
+                self.fatal = f"{target.__name__} crashed: {err!r}"
+                self.cv.notify_all()
+
+    def _read_loop(self) -> None:
+        while not self.stopping.is_set():
+            buf = self.speaker.read_frames(CHUNK)
+            end = self.now()
+            if buf:
+                self._ingest(buf, end)
+            else:
+                time.sleep(0.005)
+
+    def _ingest(self, buf: bytes, end: float) -> None:
+        count = len(buf) // 2
+        start = end - count / RATE
+        behind = int(start * RATE) - len(self.pcm) // 2
+        if behind > GAP_PAD_S * RATE:
+            self.pcm += bytes(behind * 2)
+        self.pcm += buf
+        samples = array("h", buf)
+        rms = (sum(x * x for x in samples) / count) ** 0.5
+        loud = rms >= THRESHOLD_RMS
+        with self.cv:
+            self.chunk_end = end
+            if loud:
+                self.loud_chunks.append((start, end))
+                self.last_loud_end = end
+                if not self.speaking:
+                    self.speaking = True
+                    self.segments.append([start, None])
+                    self.emit("bot_speech_start", t=start)
+            elif self.speaking and end - self.last_loud_end >= HANGOVER_S:
+                self.speaking = False
+                self.segments[-1][1] = self.last_loud_end
+                self.emit(
+                    "bot_speech_stop", t=self.last_loud_end, detected_t=round(end, 4)
+                )
+            self.cv.notify_all()
+
+    def _write_loop(self) -> None:
+        silence = bytes(CHUNK_BYTES)
+        current: dict | None = None
+        pos = 0
+        while not self.stopping.is_set():
+            if current is None:
+                with self.cv:
+                    current, self.pending = self.pending, None
+                pos = 0
+                if current:
+                    current["start"] = self.emit(
+                        "caller_play_start",
+                        line=current["text"],
+                        index=current["index"],
+                    )
+            if current is None:
+                self.mic.write_frames(silence)
+                continue
+            chunk = current["pcm"][pos : pos + CHUNK_BYTES]
+            self.mic.write_frames(chunk.ljust(CHUNK_BYTES, b"\0"))
+            pos += CHUNK_BYTES
+            if pos >= len(current["pcm"]):
+                current["stop"] = self.emit(
+                    "caller_play_stop", line=current["text"], index=current["index"]
+                )
+                with self.cv:
+                    self.plays.append(current)
+                current["done"].set()
+                current = None
+
+    def play(self, text: str, pcm: bytes) -> dict:
+        item = {
+            "text": text,
+            "pcm": pcm,
+            "index": len(self.plays),
+            "done": threading.Event(),
+        }
+        with self.cv:
+            self.pending = item
+        limit = len(pcm) / (RATE * 2) + 10.0
+        deadline = time.monotonic() + limit
+        while not item["done"].wait(0.05):
+            self.check_alive()
+            if time.monotonic() > deadline:
+                raise CallAborted(
+                    f"line {text!r} did not finish playing in {limit:.0f} s"
+                )
+        return item
+
+    def check_alive(self) -> None:
+        if self.fatal:
+            raise CallAborted(self.fatal)
+        if self.now() > self.max_call_s:
+            raise CallAborted(f"call exceeded the {self.max_call_s:.0f} s limit")
+
+    def wait_until(self, predicate, timeout: float) -> bool:
+        deadline = time.monotonic() + max(0.0, timeout)
+        with self.cv:
+            while True:
+                self.check_alive()
+                if predicate():
+                    return True
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self.cv.wait(min(remaining, 0.05))
+
+    def silent_for(self, seconds: float) -> bool:
+        return (
+            self.last_loud_end is not None
+            and self.chunk_end - self.last_loud_end >= seconds
+        )
+
+    def first_start_since(self, since: float) -> float | None:
+        return next((seg[0] for seg in self.segments if seg[0] >= since), None)
+
+    def wait_reply_start(self, since: float, timeout: float) -> float | None:
+        self.wait_until(lambda: self.first_start_since(since) is not None, timeout)
+        return self.first_start_since(since)
+
+    def settle_greeting(self) -> None:
+        self.wait_until(
+            lambda: bool(self.segments) and self.silent_for(REPLY_SILENCE_S),
+            self.joined_t + GREETING_SETTLE_S - self.now(),
+        )
+
+    def wait_reply_end(self, timeout: float) -> bool:
+        return self.wait_until(lambda: self.silent_for(REPLY_SILENCE_S), timeout)
+
+    def finish(self) -> None:
+        self.stopping.set()
+        for thread in self.threads:
+            thread.join(5.0)
+        end = self.now()
+        self.emit("caller_leaving", t=end)
+        if self.client:
+            self.leaving = True
+            left = threading.Event()
+            self.client.leave(completion=lambda error: left.set())
+            left.wait(10.0)
+            self.client.release()
+        missing = int(end * RATE) - len(self.pcm) // 2
+        if missing > 0:
+            self.pcm += bytes(missing * 2)
+        self.events_fh.close()
+
+
+class Result:
+    def __init__(self) -> None:
+        self.checks: list[dict] = []
+        self.measurements: dict = {}
+
+    def check(
+        self,
+        name: str,
+        value,
+        op: str,
+        threshold,
+        unit: str = "",
+        detail: str = "",
+    ) -> None:
+        if value is None:
+            passed = False
+        elif op == "<=":
+            passed = value <= threshold
+        elif op == ">=":
+            passed = value >= threshold
+        else:
+            passed = value == threshold
+        if isinstance(value, float):
+            value = round(value, 3)
+        self.checks.append(
+            {
+                "name": name,
+                "value": value,
+                "op": op,
+                "threshold": threshold,
+                "unit": unit,
+                "pass": passed,
+                "detail": detail,
+            }
+        )
+
+    @property
+    def passed(self) -> bool:
+        return bool(self.checks) and all(c["pass"] for c in self.checks)
+
+
+def drive_greeting(session: Session) -> None:
+    session.wait_until(lambda: bool(session.segments), GREETING_OBSERVE_S)
+    if session.segments:
+        session.wait_reply_end(REPLY_TIMEOUT_S)
+
+
+def drive_turns(session: Session, lines: dict[str, bytes]) -> None:
+    session.settle_greeting()
+    for text in TURN_LINES:
+        play = session.play(text, lines[text])
+        if session.wait_reply_start(play["start"], REPLY_TIMEOUT_S) is not None:
+            session.wait_reply_end(REPLY_TIMEOUT_S - (session.now() - play["stop"]))
+
+
+def drive_barge_in(session: Session, lines: dict[str, bytes]) -> None:
+    session.settle_greeting()
+    first = session.play(BARGE_LINE_1, lines[BARGE_LINE_1])
+    reply_start = session.wait_reply_start(first["start"], REPLY_TIMEOUT_S)
+    if reply_start is None:
+        return
+    session.wait_until(lambda: False, reply_start + BARGE_DELAY_S - session.now())
+    session.play(BARGE_LINE_2, lines[BARGE_LINE_2])
+    session.wait_until(
+        lambda: session.silent_for(REPLY_SILENCE_S) and not session.speaking, 10.0
+    )
+
+
+def drive_bot_death(session: Session, lines: dict[str, bytes], run: dict) -> None:
+    session.settle_greeting()
+    first = session.play(BARGE_LINE_1, lines[BARGE_LINE_1])
+    reply_start = session.wait_reply_start(first["start"], REPLY_TIMEOUT_S)
+    if reply_start is None:
+        return
+    session.wait_until(lambda: False, reply_start + KILL_DELAY_S - session.now())
+    pid, command = deepest_bot_py_descendant(run)
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError as err:
+        raise Failure(f"could not kill bot pid {pid}: {err}") from err
+    killed = session.emit(
+        "bot_killed", pid=pid, command=redact(command), signal="SIGKILL"
+    )
+    session.wait_until(
+        lambda: session.first_event("call_state", killed, ended_by_daily) is not None,
+        RELEASE_OBSERVE_S,
+    )
+
+
+def evaluate_greeting(session: Session, result: Result) -> None:
+    first = session.segments[0][0] if session.segments else None
+    delay = None if first is None else first - session.joined_t
+    result.measurements["join_to_first_bot_audio_s"] = (
+        None if delay is None else round(delay, 3)
+    )
+    result.check(
+        "bot_speech_starts_within",
+        delay,
+        "<=",
+        GREETING_LIMIT_S,
+        "s",
+        "no bot audio above the energy threshold within "
+        f"{GREETING_OBSERVE_S:.0f} s of caller_joined"
+        if delay is None
+        else "seconds from caller_joined to first bot speech",
+    )
+
+
+def evaluate_turns(session: Session, result: Result) -> None:
+    turns = []
+    for play in session.plays:
+        start = session.first_start_since(play["start"])
+        gap = None if start is None else start - play["stop"]
+        turns.append(
+            {
+                "line": play["text"],
+                "caller_play_start": play["start"],
+                "caller_play_stop": play["stop"],
+                "bot_speech_start": start,
+                "gap_s": None if gap is None else round(gap, 3),
+            }
+        )
+    replied = [t["gap_s"] for t in turns if t["gap_s"] is not None]
+    answered = [g for g in replied if g <= REPLY_TIMEOUT_S]
+    result.measurements["turns"] = turns
+    result.measurements["gap_median_s"] = (
+        round(statistics.median(replied), 3) if replied else None
+    )
+    result.measurements["gap_max_s"] = round(max(replied), 3) if replied else None
+    result.check(
+        "every_line_gets_a_bot_reply",
+        len(answered),
+        "==",
+        len(TURN_LINES),
+        "replies",
+        f"reply = bot speech within {REPLY_TIMEOUT_S:.0f} s of caller_play_stop",
+    )
+
+
+def loud_spans(session: Session) -> list[tuple[float, float]]:
+    spans: list[list[float]] = []
+    for start, end in session.loud_chunks:
+        if spans and start - spans[-1][1] <= SPAN_GAP_S:
+            spans[-1][1] = end
+        else:
+            spans.append([start, end])
+    return [(a, b) for a, b in spans]
+
+
+def analyse_barge_in(
+    spans: list[tuple[float, float]], play_start: float, play_end: float
+) -> dict:
+    """Find the first silence of BARGE_SILENCE_MIN_S inside the barge-in line."""
+    before = [min(b, play_start) for a, b in spans if a < play_start]
+    out = {
+        "speaking": any(
+            a < play_start and b >= play_start - BARGE_PAUSE_S for a, b in spans
+        ),
+        "last_audio_before_s": play_start - max(before) if before else None,
+        "stop_time_s": None,
+        "silent_for_s": None,
+        "resumed_before_line_end": None,
+    }
+    candidates = sorted([play_start, *(b for _, b in spans if b > play_start)])
+    for start in candidates:
+        window_end = start + BARGE_SILENCE_MIN_S
+        if window_end > play_end:
+            break
+        if any(a < window_end and b > start for a, b in spans):
+            continue
+        resume = min([a for a, _ in spans if a >= start] + [play_end])
+        out["stop_time_s"] = start - play_start
+        out["silent_for_s"] = resume - start
+        out["resumed_before_line_end"] = resume < play_end
+        break
+    return out
+
+
+def evaluate_barge_in(session: Session, result: Result) -> None:
+    by_text = {p["text"]: p for p in session.plays}
+    first, barge = by_text.get(BARGE_LINE_1), by_text.get(BARGE_LINE_2)
+    reply_start = first and session.first_start_since(first["start"])
+    gap = None if not reply_start else reply_start - first["stop"]
+    result.check(
+        "first_line_gets_a_reply",
+        gap,
+        "<=",
+        REPLY_TIMEOUT_S,
+        "s",
+        "seconds from caller_play_stop of line 1 to bot speech start",
+    )
+    if barge is None:
+        for name in (
+            "bot_speaking_when_interrupted",
+            "bot_stops_within",
+            "bot_silent_for",
+        ):
+            result.check(
+                name, None, "==", None, detail="barge-in line was never played"
+            )
+        return
+    found = analyse_barge_in(loud_spans(session), barge["start"], barge["stop"])
+    result.measurements["barge_in_caller_play_start_t"] = barge["start"]
+    for key in ("last_audio_before_s", "stop_time_s", "silent_for_s"):
+        value = found[key]
+        result.measurements[f"bot_{key}"] = None if value is None else round(value, 3)
+    result.measurements["bot_resumed_before_line_end"] = found[
+        "resumed_before_line_end"
+    ]
+    result.check(
+        "bot_speaking_when_interrupted",
+        found["speaking"],
+        "==",
+        True,
+        detail=f"bot audio within {BARGE_PAUSE_S} s before the barge-in line began; "
+        "false means the reply ended before the interruption",
+    )
+    result.check(
+        "bot_stops_within",
+        found["stop_time_s"],
+        "<=",
+        BARGE_STOP_LIMIT_S,
+        "s",
+        "seconds from caller_play_start of the barge-in line until the bot is silent "
+        f"for {BARGE_SILENCE_MIN_S} s inside that line; none = never went silent",
+    )
+    result.check(
+        "bot_silent_for",
+        found["silent_for_s"],
+        ">=",
+        BARGE_SILENCE_MIN_S,
+        "s",
+        "contiguous bot silence from the stop until the bot resumes or the line ends",
+    )
+
+
+def ended_by_daily(event: dict) -> bool:
+    return not event["self_initiated"] and event["state"] in ("leaving", "left")
+
+
+def evaluate_bot_death(session: Session, result: Result) -> None:
+    kill = session.first_event("bot_killed", 0.0)
+    if kill is None:
+        result.check(
+            "caller_released_within_limit",
+            None,
+            "<=",
+            RELEASE_LIMIT_S,
+            "s",
+            "the bot was never killed: no reply started within "
+            f"{REPLY_TIMEOUT_S:.0f} s, or see call_completed",
+        )
+        return
+    since = kill["t"]
+
+    def seconds_after(name: str, where=None) -> float | None:
+        event = session.first_event(name, since, where)
+        return None if event is None else round(event["t"] - since, 3)
+
+    released = seconds_after("call_state", ended_by_daily)
+    waited = seconds_after("caller_leaving") or 0.0
+    result.measurements.update(
+        victim_pid=kill["pid"],
+        victim_command=kill["command"],
+        observe_limit_s=RELEASE_OBSERVE_S,
+        kill_to_audio_stop_s=seconds_after("bot_speech_stop"),
+        kill_to_bot_left_s=seconds_after("remote_participant_left"),
+        kill_to_caller_released_s=released,
+    )
+    result.check(
+        "caller_released_within_limit",
+        released,
+        "<=",
+        RELEASE_LIMIT_S,
+        "s",
+        f"caller still connected {waited:.1f} s after the bot was killed"
+        if released is None
+        else "seconds from bot_killed until Daily ended the caller's call "
+        "(call_state leaving or left, not started by the caller)",
+    )
+
+
+def format_value(check: dict) -> str:
+    value = check["value"]
+    if value is None:
+        return "none"
+    return f"{value} {check['unit']}".strip()
+
+
+def print_checks(result: Result) -> None:
+    for check in result.checks:
+        print(
+            f"{'PASS' if check['pass'] else 'FAIL'}  {check['name']}: "
+            f"measured {format_value(check)}  threshold {check['op']} "
+            f"{check['threshold']} {check['unit']}".rstrip()
+        )
+        if not check["pass"] and check["detail"]:
+            print(f"      {check['detail']}")
+
+
+def load_live_run(run_dir: str, env: Env) -> tuple[Path, dict]:
+    run_dir_path, run = load_run(run_dir)
+    env.require(["DAILY_API_KEY"])
+    if run.get("cleaned_up_at"):
+        raise UsageError("this run was cleaned up; launch a new one")
+    return run_dir_path, run
+
+
+def mint_caller_token(env: Env, run: dict, user_name: str, exp: int) -> str:
+    """Return a non-owner meeting token, once the bot is alive and in the room."""
+    name = run["room_name"]
+    alive, detail = bot_process_state(run)
+    if not alive:
+        raise Failure(
+            f"bot process is gone ({detail}). A bot that exits when the caller "
+            "leaves needs a new launch for each call"
+        )
+    try:
+        if bot_in_presence(run, room_presence(env, name)) is None:
+            raise Failure(f"bot is not in room {name}; run `voice-verify doctor`")
+        token = daily_rest(
+            env,
+            "POST",
+            "/meeting-tokens",
+            {
+                "properties": {
+                    "room_name": name,
+                    "is_owner": False,
+                    "user_name": user_name,
+                    "exp": exp,
+                }
+            },
+        )["token"]
+    except RestError as err:
+        raise Failure(str(err)) from err
+    _secrets.add(token)
+    return token
+
+
+def cmd_call(args: argparse.Namespace, env: Env) -> int:
+    run_dir, run = load_live_run(args.run_dir, env)
+    name = run["room_name"]
+    token = mint_caller_token(env, run, CALLER_NAME, int(time.time()) + ROOM_TTL_S)
+
+    scenario = args.scenario
+    scenario_dir = run_dir / scenario
+    scenario_dir.mkdir(exist_ok=True)
+    texts = {
+        "greeting": [],
+        "turns": TURN_LINES,
+        "barge-in": [BARGE_LINE_1, BARGE_LINE_2],
+        "bot-death": [BARGE_LINE_1],
+    }[scenario]
+    lines = {text: prepare_line(run_dir, text) for text in texts}
+
+    Daily.init()
+    session = Session(
+        scenario_dir,
+        (run.get("bot_participant") or {}).get("id"),
+        BOT_DEATH_MAX_CALL_S if scenario == "bot-death" else MAX_CALL_S,
+    )
+    result = Result()
+    error = None
+    started_at = utc_now()
+    try:
+        session.join(run["room_url"], token)
+        if scenario == "greeting":
+            drive_greeting(session)
+        elif scenario == "turns":
+            drive_turns(session, lines)
+        elif scenario == "barge-in":
+            drive_barge_in(session, lines)
+        else:
+            drive_bot_death(session, lines, run)
+    except (Failure, CallAborted) as err:
+        error = redact(str(err))
+    finally:
+        session.finish()
+    (scenario_dir / "bot.wav").unlink(missing_ok=True)
+    with wave.open(str(scenario_dir / "bot.wav"), "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(RATE)
+        wav.writeframes(bytes(session.pcm))
+
+    call_duration = session.now()
+    if scenario != "bot-death":
+        exit_after = None
+        waited = time.monotonic()
+        while time.monotonic() - waited < EXIT_WAIT_S:
+            if not bot_process_state(run)[0]:
+                exit_after = round(time.monotonic() - waited, 2)
+                break
+            time.sleep(0.1)
+        result.measurements["bot_exit_after_caller_left_s"] = exit_after
+
+    {
+        "greeting": evaluate_greeting,
+        "turns": evaluate_turns,
+        "barge-in": evaluate_barge_in,
+        "bot-death": evaluate_bot_death,
+    }[scenario](session, result)
+    if error:
+        result.check("call_completed", False, "==", True, detail=error)
+
+    summary = {
+        "scenario": scenario,
+        "passed": result.passed,
+        "started_at": started_at,
+        "call_duration_s": round(call_duration, 2),
+        "room_name": name,
+        "parameters": {
+            "sample_rate_hz": RATE,
+            "chunk_ms": 20,
+            "energy_threshold_dbfs": THRESHOLD_DBFS,
+            "hangover_s": HANGOVER_S,
+            "reply_silence_s": REPLY_SILENCE_S,
+            "time_axis": "seconds since call start; bot.wav t=0 is the same instant",
+        },
+        "checks": result.checks,
+        "measurements": result.measurements,
+        "error": error,
+    }
+    write_json(scenario_dir / "result.json", summary)
+    print(f"voice-verify call: scenario={scenario} room={name}")
+    print_checks(result)
+    for key, value in result.measurements.items():
+        if key != "turns":
+            print(f"info  {key}: {value}")
+    for turn in result.measurements.get("turns", []):
+        print(f"info  turn {turn['line']!r}: gap {turn['gap_s']} s")
+    print(f"RESULT: {'PASS' if result.passed else 'FAIL'}  evidence: {scenario_dir}")
+    return 0 if result.passed else 1
+
+
+WORD = re.compile(r"[A-Za-z0-9]+(?:['\u2019.][A-Za-z0-9]+)*")
+UTTERANCE = re.compile(r"^\[(\d+):(\d+(?:\.\d+)?)-(\d+):(\d+(?:\.\d+)?)\]\s*(.*)$")
+
+
+def count_words(text: str) -> int:
+    return len(WORD.findall(text))
+
+
+def is_number(value: object) -> bool:
+    return isinstance(value, int | float) and not isinstance(value, bool)
+
+
+def read_jsonl(path: Path) -> list[dict]:
+    lines = path.read_text(encoding="utf-8").splitlines()
+    return [json.loads(line) for line in lines if line.strip()]
+
+
+def check_turn_log(run_dir: Path, call: dict, result: Result) -> None:
+    path = run_dir / "bot-logs" / "turns.jsonl"
+    missing = f"no {path}: launch with VOICE_AGENT_LOG_DIR=$PWD/<run dir>/bot-logs"
+    lines = read_jsonl(path) if path.is_file() else None
+    result.check(
+        "turn_log_line",
+        None if lines is None else len(lines),
+        ">=",
+        len(TURN_LINES),
+        "lines",
+        missing if lines is None else "one line per caller turn that got a reply",
+    )
+    if lines is None:
+        return
+    malformed = [
+        line
+        for line in lines
+        if not (
+            isinstance(line.get("turn"), int)
+            and isinstance(line.get("config"), str)
+            and is_number(line.get("user_bot_latency_s"))
+        )
+    ]
+    result.check(
+        "turn_log_fields",
+        len(malformed),
+        "==",
+        0,
+        "lines",
+        "lines without int turn, str config and numeric user_bot_latency_s",
+    )
+    gaps = [t["gap_s"] for t in call["measurements"]["turns"]]
+    pairs = []
+    for line in lines:
+        index = line.get("turn")
+        if line in malformed or not 1 <= index <= len(gaps):
+            continue
+        gap, latency = gaps[index - 1], line["user_bot_latency_s"]
+        pairs.append(
+            {
+                "turn": index,
+                "user_bot_latency_s": latency,
+                "gap_s": gap,
+                "agrees": gap is not None and latency <= gap + TURN_LOG_SLACK_S,
+            }
+        )
+    result.measurements["turn_pairs"] = pairs
+    result.check(
+        "turn_log_agrees",
+        sum(not pair["agrees"] for pair in pairs),
+        "==",
+        0,
+        "turns",
+        f"turns whose user_bot_latency_s exceeds the caller gap_s + {TURN_LOG_SLACK_S} s "
+        "(a turn with no caller gap counts)",
+    )
+
+
+def heard_text(run_dir: Path, call: dict) -> str:
+    """Words of the transcript from the first reply to the end of the interruption."""
+    transcript = run_dir / "barge-in" / "transcript.txt"
+    if not transcript.is_file():
+        raise UsageError(f"no {transcript}: run `voice-verify transcribe` first")
+    events = read_jsonl(run_dir / "barge-in" / "events.jsonl")
+    first_play = next(
+        (e["t"] for e in events if e["event"] == "caller_play_start"), 0.0
+    )
+    reply_start = next(
+        (
+            e["t"]
+            for e in events
+            if e["event"] == "bot_speech_start" and e["t"] >= first_play
+        ),
+        0.0,
+    )
+    measured = call["measurements"]
+    play_start = measured.get("barge_in_caller_play_start_t")
+    if play_start is None:
+        raise UsageError("the call never played the barge-in line: run `call` again")
+    stop = measured.get("bot_stop_time_s")
+    cut = play_start + (BARGE_STOP_LIMIT_S if stop is None else stop)
+    heard = []
+    for raw in transcript.read_text(encoding="utf-8").splitlines():
+        match = UTTERANCE.match(raw)
+        if not match:
+            continue
+        start = int(match[1]) * 60 + float(match[2])
+        end = int(match[3]) * 60 + float(match[4])
+        if end > reply_start and start < cut:
+            heard.append(match[5])
+    return " ".join(heard)
+
+
+def check_spoken_context(run_dir: Path, call: dict, result: Result) -> None:
+    path = run_dir / "bot-logs" / "assistant_turns.jsonl"
+    missing = f"no {path}: launch with VOICE_AGENT_LOG_DIR=$PWD/<run dir>/bot-logs"
+    replies = read_jsonl(path) if path.is_file() else None
+    cut = [r for r in replies or [] if r.get("interrupted") and not r.get("greeting")]
+    result.check(
+        "interrupted_reply_logged",
+        None if replies is None else len(cut),
+        ">=",
+        1,
+        "replies",
+        missing if replies is None else "bot replies logged with interrupted true",
+    )
+    if not cut:
+        return
+    reply = cut[0]
+    generated = reply.get("generated_text", "")
+    committed = reply.get("committed_text", "")
+    heard = heard_text(run_dir, call)
+    words = {
+        name: count_words(text)
+        for name, text in (
+            ("generated", generated),
+            ("committed", committed),
+            ("heard", heard),
+        )
+    }
+    result.measurements.update(
+        generated_text=generated,
+        committed_text=committed,
+        heard_text=heard,
+        word_counts=words,
+        stop_latency_s=reply.get("stop_latency_s"),
+    )
+    result.check(
+        "context_cutoff",
+        words["generated"] - words["committed"],
+        ">=",
+        1,
+        "words",
+        "words the LLM generated that the context did not keep",
+    )
+    result.check(
+        "context_matches_audio",
+        words["committed"] - words["heard"],
+        "<=",
+        CONTEXT_WORD_MARGIN,
+        "words",
+        "committed words beyond the words heard in transcript.txt",
+    )
+
+
+def cmd_check_logs(args: argparse.Namespace, env: Env) -> int:
+    run_dir = Path(args.run_dir).expanduser().resolve()
+    scenario_dir = run_dir / args.scenario
+    call_path = scenario_dir / "result.json"
+    if not call_path.is_file():
+        raise UsageError(
+            f"no result.json at {call_path}: run `voice-verify call` first"
+        )
+    call = read_json(call_path)
+    result = Result()
+    if args.scenario == "turns":
+        check_turn_log(run_dir, call, result)
+    else:
+        check_spoken_context(run_dir, call, result)
+    write_json(
+        scenario_dir / "check-logs.json",
+        {
+            "scenario": args.scenario,
+            "passed": result.passed,
+            "checks": result.checks,
+            "measurements": result.measurements,
+        },
+    )
+    print(f"voice-verify check-logs: scenario={args.scenario} run_dir={run_dir}")
+    print_checks(result)
+    for key, value in result.measurements.items():
+        if key != "turn_pairs":
+            print(f"info  {key}: {value}")
+    for pair in result.measurements.get("turn_pairs", []):
+        print(
+            f"info  turn {pair['turn']}: bot {pair['user_bot_latency_s']} s, "
+            f"caller gap {pair['gap_s']} s"
+        )
+    print(f"RESULT: {'PASS' if result.passed else 'FAIL'}  evidence: {scenario_dir}")
+    return 0 if result.passed else 1
+
+
+def cmd_join(args: argparse.Namespace, env: Env) -> int:
+    _, run = load_live_run(args.run_dir, env)
+    expires_at = datetime.strptime(run["room_expires_at"], TIME_FORMAT)
+    token = mint_caller_token(
+        env, run, HUMAN_NAME, int(expires_at.replace(tzinfo=UTC).timestamp())
+    )
+    print(f"{run['room_url']}?t={token}")
+    print(
+        f"Link works until {run['room_expires_at']}. One launch serves one call: "
+        "the bot exits when you leave."
+    )
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument(
+        "--env-file",
+        help="env file (default: nearest .env above the cwd or this script)",
+    )
+    parser = argparse.ArgumentParser(prog="voice-verify", description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    launch = sub.add_parser(
+        "launch", parents=[common], help="create a room, start the bot"
+    )
+    launch.add_argument("--bot-dir", required=True)
+    launch.add_argument("--bot-cmd", default=DEFAULT_BOT_CMD)
+    launch.add_argument("--run-dir", required=True)
+    launch.add_argument(
+        "--ready-timeout",
+        type=float,
+        default=DEFAULT_READY_TIMEOUT_S,
+        help="seconds to wait for the bot to appear in the room (default: %(default)s)",
+    )
+    launch.set_defaults(func=cmd_launch)
+
+    doctor = sub.add_parser("doctor", parents=[common], help="check a launched run")
+    doctor.add_argument("--run-dir", required=True)
+    doctor.set_defaults(func=cmd_doctor)
+
+    call = sub.add_parser("call", parents=[common], help="place a scripted call")
+    call.add_argument("--run-dir", required=True)
+    call.add_argument("--scenario", required=True, choices=SCENARIOS)
+    call.set_defaults(func=cmd_call)
+
+    join = sub.add_parser(
+        "join", parents=[common], help="print a link for a human to join the room"
+    )
+    join.add_argument("--run-dir", required=True)
+    join.set_defaults(func=cmd_join)
+
+    transcribe = sub.add_parser(
+        "transcribe", parents=[common], help="transcribe bot.wav"
+    )
+    transcribe.add_argument("--run-dir", required=True)
+    transcribe.add_argument("--scenario", required=True, choices=SCENARIOS)
+    transcribe.set_defaults(func=cmd_transcribe)
+
+    check_logs = sub.add_parser(
+        "check-logs",
+        parents=[common],
+        help="compare the bot's logs with a call's evidence",
+    )
+    check_logs.add_argument("--run-dir", required=True)
+    check_logs.add_argument("--scenario", required=True, choices=("turns", "barge-in"))
+    check_logs.set_defaults(func=cmd_check_logs)
+
+    cleanup = sub.add_parser(
+        "cleanup", parents=[common], help="stop the bot, delete the room"
+    )
+    cleanup.add_argument("--run-dir", required=True)
+    cleanup.set_defaults(func=cmd_cleanup)
+    return parser
+
+
+def main() -> int:
+    args = build_parser().parse_args()
+    try:
+        return args.func(args, Env(args.env_file))
+    except UsageError as err:
+        print(f"error: {redact(str(err))}", file=sys.stderr)
+        return 2
+    except (Failure, RestError) as err:
+        print(f"error: {redact(str(err))}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

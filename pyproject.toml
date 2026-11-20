@@ -1,0 +1,32 @@
+[project]
+name = "voice-agent-demo"
+version = "0.1.0"
+description = "A restaurant reservation voice agent on Pipecat and Daily, with latency and interruption logs."
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = [
+    "pipecat-ai[anthropic,cartesia,daily,deepgram,openai,runner,silero]==1.15.0",
+]
+
+[dependency-groups]
+dev = [
+    "pyright>=1.1.404,<2",
+    "pytest>=8,<10",
+    "ruff>=0.12,<1",
+]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501"]
+
+[tool.pyright]
+include = ["."]
+exclude = ["**/.*", "**/__pycache__", "verify-evidence"]
+venvPath = "."
+venv = ".venv"
+typeCheckingMode = "standard"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
