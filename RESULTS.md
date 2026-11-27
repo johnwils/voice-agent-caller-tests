@@ -104,7 +104,7 @@ In the after runs Daily ended the call before the helper's 0.4 s speech detector
 
 - A bot that hangs but stays alive. Its process keeps the call open, and the supervisor sees no exit. That needs a heartbeat.
 - The supervisor itself being killed, for example a SIGKILL of the whole process group. Room expiry is then the only backstop.
-- A phone leg. This agent has no phone number yet, so no PSTN or SIP call was tested.
+- A phone leg. This agent has no phone number, so this fix was not tested over PSTN or SIP. Since 2026-11-24 the test caller can dial +1 phone lines (`voice-verify dial`, see `README.md`), but that measures other agents, not this fix.
 - Pipecat's runner in server mode (`/start`, `/daily`) runs every bot as a task inside one server process. If that process dies, all of its callers are stranded, and this fix does not apply.
 - Starting the bot directly with `uv run bot.py -d` skips the supervisor and brings the bug back. Nothing in `bot.py` blocks that, so `scripts/voice-verify` can still reproduce the bug.
 

@@ -5,7 +5,7 @@
 # ///
 """Place a scripted call to a Pipecat bot over Daily and measure what it does.
 
-Subcommands: launch, doctor, call, join, transcribe, check-logs, cleanup.
+Subcommands: launch, doctor, call, dial, join, transcribe, check-logs, cleanup.
 Exit codes: 0 all checks passed, 1 a check or verification failed, 2 usage or
 environment error.
 """
@@ -15,7 +15,9 @@ from __future__ import annotations
 import argparse
 import contextlib
 import hashlib
+import io
 import json
+import math
 import os
 import re
 import secrets
@@ -32,8 +34,10 @@ import urllib.parse
 import urllib.request
 import wave
 from array import array
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import NamedTuple
 
 from daily import CallClient, Daily, EventHandler
 
@@ -92,6 +96,33 @@ BARGE_LINE_1 = (
 )
 BARGE_LINE_2 = "Wait, stop, hold on one moment please, I need to check something."
 SCENARIOS = ("greeting", "turns", "barge-in", "bot-death")
+DIAL_SCENARIOS = ("greeting", "turns", "barge-in")
+DISCLOSURE = (
+    "Hello. This is an automated test call. I am a computer program. "
+    "This call is recorded to measure response times. Please end the call if you object."
+)
+DIAL_ROOM_TTL_S = 900
+DIAL_MAX_PARTICIPANTS = 2
+DIAL_LIMIT = 3
+ANSWER_TIMEOUT_S = 35.0
+DIAL_GREETING_SETTLE_S = 12.0
+# Phone lines add 20 to 60 ms noise blips above the speech threshold. In the dial runs
+# of 2026-11-24 and 2026-11-25, no bot segment lasted between 0.11 and 0.16 s.
+MIN_REPLY_SPEECH_S = 0.15
+QUIET_SAMPLE_S = 2.0
+NOISE_MARGIN_DB = 10.0
+THRESHOLD_DBFS_CAP = -18.0
+SILENCE_DBFS = -96.0
+DEFAULT_DIAL_COUNTS = (
+    Path.home() / ".local" / "state" / "voice-verify" / "dial-counts.json"
+)
+NANP_E164 = re.compile(r"^\+1[2-9]\d{9}$")
+E164_TEXT = re.compile(r"\+[1-9]\d{6,14}")
+CALLER_ID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+PHONE_FIELDS = {"destination", "origin", "phoneNumber", "phone_number", "to"}
+RECORDING_WORDS = ("recording", "recorded", "record")
 
 SECRET_NAME = re.compile(r"KEY|TOKEN|SECRET|PASSWORD", re.IGNORECASE)
 _secrets: set[str] = set()
@@ -109,6 +140,169 @@ def redact(text: str) -> str:
     for value in _secrets:
         text = text.replace(value, "***")
     return text
+
+
+def mask_phone(value: str) -> str:
+    """Keep the last four digits of a phone number, or mask it entirely."""
+    digits = re.sub(r"\D", "", value)
+    if len(digits) < 4:
+        return "***"
+    return "***" + digits[-4:]
+
+
+def mask_phones(text: str) -> str:
+    """Replace E.164 numbers in text so evidence files never store them."""
+    return E164_TEXT.sub(lambda match: mask_phone(match.group(0)), text)
+
+
+def require_nanp(number: str) -> str:
+    """Return number when it is a NANP +1 number. Otherwise raise UsageError."""
+    if NANP_E164.fullmatch(number) is None:
+        raise UsageError(
+            "--to must be a NANP number in E.164 form +1XXXXXXXXXX "
+            "(country code +1, area code starting 2-9, ten digits after +1)"
+        )
+    return number
+
+
+def destination_hash(number: str) -> str:
+    """SHA-256 hex of an E.164 number. The raw number is not stored."""
+    return hashlib.sha256(number.encode()).hexdigest()
+
+
+def local_today() -> str:
+    return datetime.now().astimezone().date().isoformat()
+
+
+def speech_threshold_dbfs(noise_floor_dbfs: float) -> float:
+    """Map a measured noise floor to the active speech threshold.
+
+    A quiet line stays at THRESHOLD_DBFS. A noisy line rises by NOISE_MARGIN_DB.
+    A very loud line caps at THRESHOLD_DBFS_CAP.
+    """
+    raised = noise_floor_dbfs + NOISE_MARGIN_DB
+    return min(THRESHOLD_DBFS_CAP, max(THRESHOLD_DBFS, raised))
+
+
+def rms_to_dbfs(rms: float) -> float:
+    if rms <= 0:
+        return SILENCE_DBFS
+    return 20.0 * math.log10(rms / 32768.0)
+
+
+def noise_floor_from_chunks(
+    chunks: list[tuple[float, float, float, int]],
+    since: float,
+    limit_s: float = QUIET_SAMPLE_S,
+) -> float | None:
+    """Energy-weighted dBFS of quiet chunks that start at or after since."""
+    taken = 0.0
+    energy = 0.0
+    count = 0
+    for start, end, rms, samples in chunks:
+        if start < since or samples <= 0 or end <= start:
+            continue
+        if taken >= limit_s:
+            break
+        duration = end - start
+        use = min(duration, limit_s - taken)
+        used = max(1, int(samples * (use / duration)))
+        energy += rms * rms * used
+        count += used
+        taken += use
+    if count == 0:
+        return None
+    return rms_to_dbfs((energy / count) ** 0.5)
+
+
+def recording_disclosed(transcript: str) -> bool:
+    """True when the greeting told the caller the call is recorded."""
+    text = transcript.casefold()
+    return any(word in text for word in RECORDING_WORDS)
+
+
+def _pcm_samples(pcm: bytes) -> array:
+    if len(pcm) % 2:
+        pcm = pcm[:-1]
+    samples: array = array("h")
+    samples.frombytes(pcm)
+    return samples
+
+
+def interleave_stereo(caller: bytes, callee: bytes) -> bytes:
+    """Left is caller, right is callee. The shorter leg is zero-padded."""
+    left = _pcm_samples(caller)
+    right = _pcm_samples(callee)
+    length = max(len(left), len(right))
+    if len(left) < length:
+        left.extend([0] * (length - len(left)))
+    if len(right) < length:
+        right.extend([0] * (length - len(right)))
+    mixed: array = array("h")
+    for index in range(length):
+        mixed.append(left[index])
+        mixed.append(right[index])
+    return mixed.tobytes()
+
+
+def _day_counts(entry: object) -> dict[str, int]:
+    """Return {local date: count} for one destination. Ignore malformed entries."""
+    if not isinstance(entry, dict):
+        return {}
+    counts: dict[str, int] = {}
+    for day, count in entry.items():
+        if (
+            isinstance(day, str)
+            and isinstance(count, int)
+            and not isinstance(count, bool)
+            and count >= 0
+        ):
+            counts[day] = count
+    return counts
+
+
+def _read_dial_counts(path: Path) -> dict:
+    if not path.is_file():
+        return {}
+    data = read_json(path)
+    if not isinstance(data, dict):
+        raise UsageError(f"dial count file is not an object: {path}")
+    return data
+
+
+def dial_count(path: Path, number: str, today: str) -> int:
+    """Return today's count for number. A missing file or a new day is 0."""
+    return _day_counts(_read_dial_counts(path).get(destination_hash(number))).get(
+        today, 0
+    )
+
+
+def ensure_dial_allowed(path: Path, number: str, today: str) -> None:
+    if dial_count(path, number, today) >= DIAL_LIMIT:
+        raise UsageError(
+            "daily dial limit reached for this number (3 calls per local day)"
+        )
+
+
+def increment_dial_count(path: Path, number: str, today: str) -> int:
+    """Count one dial for today. Raise UsageError when today's count is already 3.
+
+    The file is keyed by the SHA-256 of the E.164 number. Each value is a map of
+    local date to count. The raw number is never stored. A new date starts at 0.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = _read_dial_counts(path)
+    key = destination_hash(number)
+    counts = _day_counts(data.get(key))
+    count = counts.get(today, 0)
+    if count >= DIAL_LIMIT:
+        raise UsageError(
+            "daily dial limit reached for this number (3 calls per local day)"
+        )
+    counts[today] = count + 1
+    data[key] = counts
+    write_json(path, data)
+    return count + 1
 
 
 def utc_now() -> str:
@@ -549,12 +743,7 @@ def format_time(seconds: float) -> str:
     return f"{int(seconds // 60):02d}:{seconds % 60:04.1f}"
 
 
-def cmd_transcribe(args: argparse.Namespace, env: Env) -> int:
-    env.require(["DEEPGRAM_API_KEY"])
-    run_dir = Path(args.run_dir).expanduser().resolve()
-    wav_path = run_dir / args.scenario / "bot.wav"
-    if not wav_path.is_file():
-        raise UsageError(f"no bot.wav at {wav_path}: run `voice-verify call` first")
+def deepgram_results(env: Env, wav_bytes: bytes) -> dict:
     query = urllib.parse.urlencode(
         {
             "model": DEEPGRAM_MODEL,
@@ -570,19 +759,55 @@ def cmd_transcribe(args: argparse.Namespace, env: Env) -> int:
             "Authorization": f"Token {env.get('DEEPGRAM_API_KEY')}",
             "Content-Type": "audio/wav",
         },
-        wav_path.read_bytes(),
+        wav_bytes,
         timeout=120.0,
     )
-    results = json.loads(raw)["results"]
+    return json.loads(raw)["results"]
+
+
+def format_transcript_lines(results: dict) -> list[str]:
     utterances = results.get("utterances") or []
     if utterances:
-        lines = [
+        return [
             f"[{format_time(u['start'])}-{format_time(u['end'])}] {u['transcript']}"
             for u in utterances
         ]
-    else:
-        alt = results["channels"][0]["alternatives"][0]["transcript"].strip()
-        lines = [alt] if alt else ["(no speech detected)"]
+    alt = results["channels"][0]["alternatives"][0]["transcript"].strip()
+    return [alt] if alt else ["(no speech detected)"]
+
+
+def transcript_text(results: dict) -> str:
+    utterances = results.get("utterances") or []
+    spoken = [
+        utterance.get("transcript", "").strip()
+        for utterance in utterances
+        if isinstance(utterance, dict) and utterance.get("transcript", "").strip()
+    ]
+    if spoken:
+        return " ".join(spoken)
+    try:
+        return results["channels"][0]["alternatives"][0]["transcript"].strip()
+    except (KeyError, IndexError, TypeError):
+        return ""
+
+
+def pcm_to_wav(pcm: bytes) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(RATE)
+        wav.writeframes(pcm)
+    return buf.getvalue()
+
+
+def cmd_transcribe(args: argparse.Namespace, env: Env) -> int:
+    env.require(["DEEPGRAM_API_KEY"])
+    run_dir = Path(args.run_dir).expanduser().resolve()
+    wav_path = run_dir / args.scenario / "bot.wav"
+    if not wav_path.is_file():
+        raise UsageError(f"no bot.wav at {wav_path}: run `voice-verify call` first")
+    lines = format_transcript_lines(deepgram_results(env, wav_path.read_bytes()))
     out = wav_path.with_name("transcript.txt")
     out.write_text("\n".join(lines) + "\n", encoding="utf-8")
     print(f"wrote {out}")
@@ -625,8 +850,18 @@ class CallAborted(Exception):
 class Session(EventHandler):
     """One caller connection: virtual mic writer, virtual speaker reader, events."""
 
+    def __new__(cls, *args: object, **kwargs: object) -> Session:
+        # daily-python's EventHandler.__new__ rejects keyword arguments.
+        return super().__new__(cls)
+
     def __init__(
-        self, scenario_dir: Path, expected_bot_id: str | None, max_call_s: float
+        self,
+        scenario_dir: Path,
+        expected_bot_id: str | None,
+        max_call_s: float,
+        *,
+        audio_gate_open: bool = True,
+        min_speech_s: float = 0.0,
     ):
         super().__init__()
         self.t0 = time.monotonic()
@@ -637,15 +872,28 @@ class Session(EventHandler):
         self.events_fh = (scenario_dir / "events.jsonl").open("w", encoding="utf-8")
         self.expected_bot_id = expected_bot_id
         self.pcm = bytearray()
+        self.caller_pcm = bytearray()
         self.chunk_end = 0.0
         self.last_loud_end: float | None = None
         self.speaking = False
         self.segments: list[list[float | None]] = []
         self.loud_chunks: list[tuple[float, float]] = []
+        self.quiet_chunks: list[tuple[float, float, float, int]] = []
         self.plays: list[dict] = []
         self.joined_t = 0.0
+        self.answered_t: float | None = None
+        self.disclosure_t: float | None = None
+        self.record_origin: float | None = None
+        self.audio_gate_open = audio_gate_open
+        self.min_speech_s = min_speech_s
+        self.threshold_dbfs = THRESHOLD_DBFS
+        self.threshold_rms = THRESHOLD_RMS
+        self.noise_floor_dbfs: float | None = None
         self.bot_seen = False
         self.fatal: str | None = None
+        self.remote_ended = False
+        self.stopping_dialout = False
+        self.dialout_id: str | None = None
         self.stopping = threading.Event()
         self.pending: dict | None = None
         self.client: CallClient | None = None
@@ -659,12 +907,20 @@ class Session(EventHandler):
     def emit(self, event: str, t: float | None = None, **fields) -> float:
         with self.cv:
             stamp = round(self.now() if t is None else t, 4)
-            record = {"t": stamp, "event": event, **fields}
+            record = json.loads(
+                mask_phones(json.dumps({"t": stamp, "event": event, **fields}))
+            )
             self.events.append(record)
             self.events_fh.write(json.dumps(record) + "\n")
             self.events_fh.flush()
             self.cv.notify_all()
         return stamp
+
+    def anchor_t(self) -> float:
+        """Start of the measured call: answer time for PSTN, join time for WebRTC."""
+        if self.answered_t is not None:
+            return self.answered_t
+        return self.joined_t
 
     def first_event(self, name: str, since: float, where=None) -> dict | None:
         with self.cv:
@@ -704,6 +960,64 @@ class Session(EventHandler):
 
     def on_error(self, message):
         self.emit("daily_error", message=redact(str(message)))
+
+    def _dialout_fields(self, data: object) -> dict:
+        if not isinstance(data, Mapping):
+            text = "" if data is None else mask_phones(str(data))
+            return {"data": text}
+        fields: dict = {}
+        for key, value in data.items():
+            name = str(key)
+            if isinstance(value, str) and (
+                name in PHONE_FIELDS or E164_TEXT.fullmatch(value)
+            ):
+                fields[name] = mask_phone(value)
+            elif isinstance(value, str | int | float | bool) or value is None:
+                fields[name] = value
+            else:
+                fields[name] = mask_phones(str(value))
+        return fields
+
+    def on_dialout_connected(self, data):
+        if isinstance(data, Mapping):
+            session_id = data.get("sessionId")
+            if session_id and not self.dialout_id:
+                self.dialout_id = str(session_id)
+        self.emit("dialout_connected", dialout=self._dialout_fields(data))
+
+    def on_dialout_answered(self, data):
+        with self.cv:
+            if self.answered_t is None:
+                self.answered_t = self.now()
+                self.record_origin = self.answered_t
+                self.audio_gate_open = True
+                self.cv.notify_all()
+            answered = self.answered_t
+        self.emit("dialout_answered", t=answered, dialout=self._dialout_fields(data))
+
+    def on_dialout_stopped(self, data):
+        self.emit("dialout_stopped", dialout=self._dialout_fields(data))
+        if self.stopping_dialout:
+            return
+        self.emit("call_state", state="left", self_initiated=False)
+        with self.cv:
+            self.remote_ended = True
+            if self.answered_t is None:
+                self.fatal = "dial-out stopped before the call was answered"
+            self.cv.notify_all()
+
+    def on_dialout_error(self, data):
+        fields = self._dialout_fields(data)
+        self.emit("dialout_error", dialout=fields)
+        detail = fields.get("message") or fields.get("error") or fields.get("errorMsg")
+        if not isinstance(detail, str) or not detail:
+            detail = "dial-out error"
+        with self.cv:
+            self.fatal = f"dial-out error: {detail}"
+            self.cv.notify_all()
+
+    def on_dialout_warning(self, data):
+        self.emit("dialout_warning", dialout=self._dialout_fields(data))
 
     def join(self, room_url: str, token: str) -> None:
         self.mic = Daily.create_microphone_device(MIC_NAME, RATE, 1)
@@ -767,15 +1081,22 @@ class Session(EventHandler):
                 time.sleep(0.005)
 
     def _ingest(self, buf: bytes, end: float) -> None:
+        if not self.audio_gate_open:
+            return
         count = len(buf) // 2
+        if count <= 0:
+            return
         start = end - count / RATE
-        behind = int(start * RATE) - len(self.pcm) // 2
+        origin = 0.0 if self.record_origin is None else self.record_origin
+        if self.record_origin is not None and start < self.record_origin:
+            return
+        behind = int((start - origin) * RATE) - len(self.pcm) // 2
         if behind > GAP_PAD_S * RATE:
             self.pcm += bytes(behind * 2)
         self.pcm += buf
         samples = array("h", buf)
         rms = (sum(x * x for x in samples) / count) ** 0.5
-        loud = rms >= THRESHOLD_RMS
+        loud = rms >= self.threshold_rms
         with self.cv:
             self.chunk_end = end
             if loud:
@@ -791,7 +1112,14 @@ class Session(EventHandler):
                 self.emit(
                     "bot_speech_stop", t=self.last_loud_end, detected_t=round(end, 4)
                 )
+            else:
+                self.quiet_chunks.append((start, end, rms, count))
             self.cv.notify_all()
+
+    def _write_mic(self, chunk: bytes) -> None:
+        self.mic.write_frames(chunk)
+        if self.audio_gate_open:
+            self.caller_pcm += chunk
 
     def _write_loop(self) -> None:
         silence = bytes(CHUNK_BYTES)
@@ -809,10 +1137,10 @@ class Session(EventHandler):
                         index=current["index"],
                     )
             if current is None:
-                self.mic.write_frames(silence)
+                self._write_mic(silence)
                 continue
             chunk = current["pcm"][pos : pos + CHUNK_BYTES]
-            self.mic.write_frames(chunk.ljust(CHUNK_BYTES, b"\0"))
+            self._write_mic(chunk.ljust(CHUNK_BYTES, b"\0"))
             pos += CHUNK_BYTES
             if pos >= len(current["pcm"]):
                 current["stop"] = self.emit(
@@ -823,11 +1151,12 @@ class Session(EventHandler):
                 current["done"].set()
                 current = None
 
-    def play(self, text: str, pcm: bytes) -> dict:
+    def play(self, text: str, pcm: bytes, *, warmup: bool = False) -> dict:
         item = {
             "text": text,
             "pcm": pcm,
             "index": len(self.plays),
+            "warmup": warmup,
             "done": threading.Event(),
         }
         with self.cv:
@@ -845,6 +1174,8 @@ class Session(EventHandler):
     def check_alive(self) -> None:
         if self.fatal:
             raise CallAborted(self.fatal)
+        if self.remote_ended and self.answered_t is not None:
+            raise CallAborted("dial-out stopped")
         if self.now() > self.max_call_s:
             raise CallAborted(f"call exceeded the {self.max_call_s:.0f} s limit")
 
@@ -866,18 +1197,135 @@ class Session(EventHandler):
             and self.chunk_end - self.last_loud_end >= seconds
         )
 
+    def _long_enough(self, seg: list[float | None]) -> bool:
+        """A segment still open counts once its loud span reaches min_speech_s."""
+        start, end = seg
+        if end is None:
+            end = self.last_loud_end
+        return (
+            start is not None and end is not None and end - start >= self.min_speech_s
+        )
+
     def first_start_since(self, since: float) -> float | None:
-        return next((seg[0] for seg in self.segments if seg[0] >= since), None)
+        return next(
+            (
+                seg[0]
+                for seg in self.segments
+                if seg[0] >= since and self._long_enough(seg)
+            ),
+            None,
+        )
 
     def wait_reply_start(self, since: float, timeout: float) -> float | None:
         self.wait_until(lambda: self.first_start_since(since) is not None, timeout)
         return self.first_start_since(since)
 
     def settle_greeting(self) -> None:
+        anchor = self.anchor_t()
+        limit = (
+            DIAL_GREETING_SETTLE_S
+            if self.answered_t is not None
+            else GREETING_SETTLE_S
+        )
         self.wait_until(
             lambda: bool(self.segments) and self.silent_for(REPLY_SILENCE_S),
-            self.joined_t + GREETING_SETTLE_S - self.now(),
+            anchor + limit - self.now(),
         )
+
+    def _quiet_duration(self, since: float) -> float:
+        total = 0.0
+        for start, end, _rms, _count in self.quiet_chunks:
+            if start >= since:
+                total += end - start
+        return total
+
+    def greeting_end(self) -> float:
+        with self.cv:
+            anchor = self.anchor_t()
+            if not self.segments:
+                return anchor
+            end = self.segments[-1][1]
+            if end is None:
+                end = self.last_loud_end
+            if end is None:
+                return anchor
+            return max(anchor, float(end))
+
+    def calibrate_noise_floor(self) -> float | None:
+        """Sample up to 2 s of quiet audio and raise the speech threshold to match."""
+        since = self.greeting_end()
+        self.wait_until(
+            lambda: self._quiet_duration(since) >= QUIET_SAMPLE_S,
+            QUIET_SAMPLE_S,
+        )
+        with self.cv:
+            chunks = list(self.quiet_chunks)
+        floor = noise_floor_from_chunks(chunks, since, QUIET_SAMPLE_S)
+        if floor is None:
+            floor = noise_floor_from_chunks(chunks, self.anchor_t(), QUIET_SAMPLE_S)
+        if floor is None:
+            self.noise_floor_dbfs = None
+            return None
+        self.noise_floor_dbfs = round(floor, 2)
+        self.set_speech_threshold(speech_threshold_dbfs(self.noise_floor_dbfs))
+        return self.noise_floor_dbfs
+
+    def set_speech_threshold(self, dbfs: float) -> None:
+        self.threshold_dbfs = round(dbfs, 2)
+        self.threshold_rms = 32768 * 10 ** (self.threshold_dbfs / 20)
+
+    def wait_for_answer(self, timeout: float) -> None:
+        self.wait_until(
+            lambda: self.answered_t is not None or self.fatal is not None,
+            timeout,
+        )
+        if self.fatal:
+            raise CallAborted(self.fatal)
+        if self.answered_t is None:
+            raise CallAborted(f"dial-out was not answered within {timeout:.0f} s")
+
+    def start_dialout(self, phone: str, caller_id: str | None) -> None:
+        if self.client is None:
+            raise Failure("caller is not in the room")
+        settings: dict[str, str] = {"phoneNumber": phone}
+        if caller_id:
+            settings["callerId"] = caller_id
+        done = threading.Event()
+        outcome: dict = {}
+
+        def completed(data: str, error: str | None) -> None:
+            outcome["data"] = data
+            outcome["error"] = error
+            done.set()
+
+        self.client.start_dialout(settings, completion=completed)
+        if not done.wait(JOIN_TIMEOUT_S):
+            raise Failure(f"start_dialout did not finish within {JOIN_TIMEOUT_S:.0f} s")
+        if outcome.get("error"):
+            raise Failure(
+                "start_dialout failed: " + mask_phones(redact(str(outcome["error"])))
+            )
+        data = outcome.get("data")
+        if isinstance(data, str) and data:
+            self.dialout_id = data
+        self.emit("dialout_started")
+
+    def stop_active_dialout(self) -> None:
+        client = self.client
+        dialout_id = self.dialout_id
+        if client is None or not dialout_id:
+            return
+        done = threading.Event()
+
+        def finished(error: str | None) -> None:
+            if error:
+                self.emit("dialout_stop_error", message=mask_phones(redact(error)))
+            done.set()
+
+        self.stopping_dialout = True
+        client.stop_dialout(dialout_id, completion=finished)
+        done.wait(10.0)
+        self.dialout_id = None
 
     def wait_reply_end(self, timeout: float) -> bool:
         return self.wait_until(lambda: self.silent_for(REPLY_SILENCE_S), timeout)
@@ -894,9 +1342,12 @@ class Session(EventHandler):
             self.client.leave(completion=lambda error: left.set())
             left.wait(10.0)
             self.client.release()
-        missing = int(end * RATE) - len(self.pcm) // 2
-        if missing > 0:
-            self.pcm += bytes(missing * 2)
+        origin = 0.0 if self.record_origin is None else self.record_origin
+        # An unanswered dial-out never opens the gate, so do not pad ring time in.
+        if self.audio_gate_open or self.record_origin is not None:
+            missing = int((end - origin) * RATE) - len(self.pcm) // 2
+            if missing > 0:
+                self.pcm += bytes(missing * 2)
         self.events_fh.close()
 
 
@@ -941,28 +1392,77 @@ class Result:
         return bool(self.checks) and all(c["pass"] for c in self.checks)
 
 
+class Script(NamedTuple):
+    """The caller lines a run speaks. The disclosure is never part of it."""
+
+    turns: Sequence[str]
+    barge: tuple[str, str]
+    source: str | None = None
+
+
+DEFAULT_SCRIPT = Script(TURN_LINES, (BARGE_LINE_1, BARGE_LINE_2))
+
+
+def load_script(path: str) -> Script:
+    """Read a --lines-file. Raise UsageError when it is unreadable or malformed."""
+    source = Path(path).expanduser()
+    try:
+        data = json.loads(source.read_text(encoding="utf-8"))
+    except OSError as err:
+        raise UsageError(
+            f"--lines-file cannot be read: {source} ({err.strerror})"
+        ) from err
+    except ValueError as err:
+        raise UsageError(
+            f"--lines-file is not valid UTF-8 JSON: {source} ({err})"
+        ) from err
+    if not isinstance(data, dict) or set(data) != {"turns", "barge"}:
+        raise UsageError(
+            '--lines-file must be a JSON object with exactly the keys "turns" and "barge"'
+        )
+    turns, barge = data["turns"], data["barge"]
+    if not isinstance(turns, list) or not turns:
+        raise UsageError('--lines-file "turns" must be a non-empty list of strings')
+    if not isinstance(barge, list) or len(barge) != 2:
+        raise UsageError('--lines-file "barge" must be a list of exactly two strings')
+    for name, items in (("turns", turns), ("barge", barge)):
+        for index, item in enumerate(items):
+            if not isinstance(item, str) or not item.strip():
+                raise UsageError(
+                    f'--lines-file "{name}"[{index}] must be a non-empty string'
+                )
+    if barge[0] == barge[1]:
+        raise UsageError('--lines-file "barge" lines must differ')
+    return Script(turns, (barge[0], barge[1]), str(source.resolve()))
+
+
 def drive_greeting(session: Session) -> None:
     session.wait_until(lambda: bool(session.segments), GREETING_OBSERVE_S)
     if session.segments:
         session.wait_reply_end(REPLY_TIMEOUT_S)
 
 
-def drive_turns(session: Session, lines: dict[str, bytes]) -> None:
+def drive_turns(
+    session: Session, lines: dict[str, bytes], script: Script = DEFAULT_SCRIPT
+) -> None:
     session.settle_greeting()
-    for text in TURN_LINES:
+    for text in script.turns:
         play = session.play(text, lines[text])
         if session.wait_reply_start(play["start"], REPLY_TIMEOUT_S) is not None:
             session.wait_reply_end(REPLY_TIMEOUT_S - (session.now() - play["stop"]))
 
 
-def drive_barge_in(session: Session, lines: dict[str, bytes]) -> None:
+def drive_barge_in(
+    session: Session, lines: dict[str, bytes], script: Script = DEFAULT_SCRIPT
+) -> None:
+    long_line, interrupt_line = script.barge
     session.settle_greeting()
-    first = session.play(BARGE_LINE_1, lines[BARGE_LINE_1])
+    first = session.play(long_line, lines[long_line])
     reply_start = session.wait_reply_start(first["start"], REPLY_TIMEOUT_S)
     if reply_start is None:
         return
     session.wait_until(lambda: False, reply_start + BARGE_DELAY_S - session.now())
-    session.play(BARGE_LINE_2, lines[BARGE_LINE_2])
+    session.play(interrupt_line, lines[interrupt_line])
     session.wait_until(
         lambda: session.silent_for(REPLY_SILENCE_S) and not session.speaking, 10.0
     )
@@ -990,8 +1490,12 @@ def drive_bot_death(session: Session, lines: dict[str, bytes], run: dict) -> Non
 
 
 def evaluate_greeting(session: Session, result: Result) -> None:
+    anchor = session.anchor_t()
+    anchor_name = (
+        "dialout_answered" if session.answered_t is not None else "caller_joined"
+    )
     first = session.segments[0][0] if session.segments else None
-    delay = None if first is None else first - session.joined_t
+    delay = None if first is None else first - anchor
     result.measurements["join_to_first_bot_audio_s"] = (
         None if delay is None else round(delay, 3)
     )
@@ -1002,15 +1506,22 @@ def evaluate_greeting(session: Session, result: Result) -> None:
         GREETING_LIMIT_S,
         "s",
         "no bot audio above the energy threshold within "
-        f"{GREETING_OBSERVE_S:.0f} s of caller_joined"
+        f"{GREETING_OBSERVE_S:.0f} s of {anchor_name}"
         if delay is None
-        else "seconds from caller_joined to first bot speech",
+        else f"seconds from {anchor_name} to first bot speech",
     )
 
 
-def evaluate_turns(session: Session, result: Result) -> None:
+def measured_plays(session: Session) -> list[dict]:
+    """Caller lines that count toward the scenario. Warm-up disclosure is excluded."""
+    return [play for play in session.plays if not play.get("warmup")]
+
+
+def evaluate_turns(
+    session: Session, result: Result, script: Script = DEFAULT_SCRIPT
+) -> None:
     turns = []
-    for play in session.plays:
+    for play in measured_plays(session):
         start = session.first_start_since(play["start"])
         gap = None if start is None else start - play["stop"]
         turns.append(
@@ -1033,7 +1544,7 @@ def evaluate_turns(session: Session, result: Result) -> None:
         "every_line_gets_a_bot_reply",
         len(answered),
         "==",
-        len(TURN_LINES),
+        len(script.turns),
         "replies",
         f"reply = bot speech within {REPLY_TIMEOUT_S:.0f} s of caller_play_stop",
     )
@@ -1078,9 +1589,11 @@ def analyse_barge_in(
     return out
 
 
-def evaluate_barge_in(session: Session, result: Result) -> None:
-    by_text = {p["text"]: p for p in session.plays}
-    first, barge = by_text.get(BARGE_LINE_1), by_text.get(BARGE_LINE_2)
+def evaluate_barge_in(
+    session: Session, result: Result, script: Script = DEFAULT_SCRIPT
+) -> None:
+    by_text = {p["text"]: p for p in measured_plays(session)}
+    first, barge = (by_text.get(text) for text in script.barge)
     reply_start = first and session.first_start_since(first["start"])
     gap = None if not reply_start else reply_start - first["stop"]
     result.check(
@@ -1278,12 +1791,7 @@ def cmd_call(args: argparse.Namespace, env: Env) -> int:
         error = redact(str(err))
     finally:
         session.finish()
-    (scenario_dir / "bot.wav").unlink(missing_ok=True)
-    with wave.open(str(scenario_dir / "bot.wav"), "wb") as wav:
-        wav.setnchannels(1)
-        wav.setsampwidth(2)
-        wav.setframerate(RATE)
-        wav.writeframes(bytes(session.pcm))
+    write_recordings(scenario_dir, session)
 
     call_duration = session.now()
     if scenario != "bot-death":
@@ -1307,6 +1815,7 @@ def cmd_call(args: argparse.Namespace, env: Env) -> int:
 
     summary = {
         "scenario": scenario,
+        "leg": "webrtc",
         "passed": result.passed,
         "started_at": started_at,
         "call_duration_s": round(call_duration, 2),
@@ -1356,11 +1865,12 @@ def check_turn_log(run_dir: Path, call: dict, result: Result) -> None:
     path = run_dir / "bot-logs" / "turns.jsonl"
     missing = f"no {path}: launch with VOICE_AGENT_LOG_DIR=$PWD/<run dir>/bot-logs"
     lines = read_jsonl(path) if path.is_file() else None
+    played = call.get("lines", {}).get("turns", TURN_LINES)
     result.check(
         "turn_log_line",
         None if lines is None else len(lines),
         ">=",
-        len(TURN_LINES),
+        len(played),
         "lines",
         missing if lines is None else "one line per caller turn that got a reply",
     )
@@ -1534,6 +2044,305 @@ def cmd_check_logs(args: argparse.Namespace, env: Env) -> int:
     return 0 if result.passed else 1
 
 
+def write_bot_wav(path: Path, pcm: bytes) -> None:
+    path.unlink(missing_ok=True)
+    with wave.open(str(path), "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(RATE)
+        wav.writeframes(pcm)
+
+
+def write_call_wav(path: Path, caller: bytes, callee: bytes) -> None:
+    path.unlink(missing_ok=True)
+    with wave.open(str(path), "wb") as wav:
+        wav.setnchannels(2)
+        wav.setsampwidth(2)
+        wav.setframerate(RATE)
+        wav.writeframes(interleave_stereo(caller, callee))
+
+
+def write_recordings(scenario_dir: Path, session: Session) -> None:
+    callee = bytes(session.pcm)
+    write_bot_wav(scenario_dir / "bot.wav", callee)
+    write_call_wav(scenario_dir / "call.wav", bytes(session.caller_pcm), callee)
+
+
+def greeting_pcm(session: Session) -> bytes:
+    """Callee audio from answer until the disclosure starts, or the whole take."""
+    pcm = bytes(session.pcm)
+    if session.disclosure_t is None or session.answered_t is None:
+        return pcm
+    frames = int(max(0.0, session.disclosure_t - session.answered_t) * RATE)
+    return pcm[: frames * 2]
+
+
+def transcribe_greeting(env: Env, session: Session) -> str:
+    pcm = greeting_pcm(session)
+    if not pcm:
+        return ""
+    return transcript_text(deepgram_results(env, pcm_to_wav(pcm)))
+
+
+def measure_echo(session: Session, script: Script = DEFAULT_SCRIPT) -> tuple[int, bool]:
+    """Count loud callee chunks that overlap caller speech, except the barge-in line."""
+    windows = [
+        (play["start"], play["stop"])
+        for play in session.plays
+        if play.get("text") != script.barge[1] and "start" in play and "stop" in play
+    ]
+    count = 0
+    for start, end in session.loud_chunks:
+        if any(start < stop and end > begin for begin, stop in windows):
+            count += 1
+    return count, count > 0
+
+
+def drive_dial(
+    session: Session, scenario: str, lines: dict[str, bytes], script: Script
+) -> None:
+    session.settle_greeting()
+    session.calibrate_noise_floor()
+    play = session.play(DISCLOSURE, lines[DISCLOSURE], warmup=True)
+    session.disclosure_t = play["start"]
+    session.emit("disclosure", t=play["start"])
+    if session.wait_reply_start(play["start"], REPLY_TIMEOUT_S) is not None:
+        session.wait_reply_end(REPLY_TIMEOUT_S - (session.now() - play["stop"]))
+    if scenario == "turns":
+        drive_turns(session, lines, script)
+    elif scenario == "barge-in":
+        drive_barge_in(session, lines, script)
+
+
+def create_dial_room(env: Env) -> dict:
+    now = int(time.time())
+    return daily_rest(
+        env,
+        "POST",
+        "/rooms",
+        {
+            "privacy": "private",
+            "properties": {
+                "enable_dialout": True,
+                "exp": now + DIAL_ROOM_TTL_S,
+                "eject_at_room_exp": True,
+                "max_participants": DIAL_MAX_PARTICIPANTS,
+            },
+        },
+    )
+
+
+def mint_owner_token(env: Env, room_name: str) -> str:
+    token = daily_rest(
+        env,
+        "POST",
+        "/meeting-tokens",
+        {
+            "properties": {
+                "room_name": room_name,
+                "is_owner": True,
+                "user_name": CALLER_NAME,
+                "exp": int(time.time()) + DIAL_ROOM_TTL_S,
+            }
+        },
+    )["token"]
+    _secrets.add(token)
+    return token
+
+
+def delete_dial_room(env: Env, room_name: str) -> None:
+    try:
+        daily_rest(env, "DELETE", f"/rooms/{room_name}")
+        print(f"room: deleted {room_name}")
+    except RestError as err:
+        if err.status == 404:
+            print(f"room: {room_name} not found (already deleted or expired)")
+            return
+        print(
+            f"warning: could not delete room {room_name}: {mask_phones(str(err))}",
+            file=sys.stderr,
+        )
+
+
+def cmd_dial(args: argparse.Namespace, env: Env) -> int:
+    number = require_nanp(args.to)
+    caller_id = args.caller_id
+    if caller_id is not None and CALLER_ID_RE.fullmatch(caller_id) is None:
+        raise UsageError("--caller-id must be a UUID")
+    script = DEFAULT_SCRIPT if args.lines_file is None else load_script(args.lines_file)
+    counts_path = (
+        Path(args.rate_limit_file).expanduser()
+        if args.rate_limit_file
+        else DEFAULT_DIAL_COUNTS
+    )
+    today = local_today()
+    ensure_dial_allowed(counts_path, number, today)
+    env.require(["DAILY_API_KEY"])
+
+    run_dir = Path(args.run_dir).expanduser().resolve()
+    run_dir.mkdir(parents=True, exist_ok=True)
+    scenario = args.scenario
+    if scenario not in DIAL_SCENARIOS:
+        raise UsageError(f"unknown dial scenario: {scenario}")
+    scenario_dir = run_dir / scenario
+    scenario_dir.mkdir(exist_ok=True)
+    texts = [DISCLOSURE]
+    if scenario == "turns":
+        texts.extend(script.turns)
+    elif scenario == "barge-in":
+        texts.extend(script.barge)
+    lines = {text: prepare_line(run_dir, text) for text in texts}
+
+    room: dict | None = None
+    session: Session | None = None
+    error: str | None = None
+    result = Result()
+    started_at = utc_now()
+    try:
+        room = create_dial_room(env)
+        token = mint_owner_token(env, room["name"])
+        Daily.init()
+        session = Session(
+            scenario_dir,
+            None,
+            MAX_CALL_S,
+            audio_gate_open=False,
+            min_speech_s=MIN_REPLY_SPEECH_S,
+        )
+        session.join(room["url"], token)
+        print(DISCLOSURE, flush=True)
+        increment_dial_count(counts_path, number, today)
+        session.start_dialout(number, caller_id)
+        session.wait_for_answer(ANSWER_TIMEOUT_S)
+        drive_dial(session, scenario, lines, script)
+    except UsageError:
+        raise
+    except (Failure, CallAborted, RestError) as err:
+        error = mask_phones(redact(str(err)))
+    finally:
+        if session is not None:
+            try:
+                session.stop_active_dialout()
+            except (Failure, RestError, OSError) as err:
+                print(
+                    "warning: stop_dialout failed: " + mask_phones(redact(str(err))),
+                    file=sys.stderr,
+                )
+            try:
+                session.finish()
+            except (Failure, OSError) as err:
+                print(
+                    "warning: finish failed: " + mask_phones(redact(str(err))),
+                    file=sys.stderr,
+                )
+        if room is not None and isinstance(room.get("name"), str):
+            delete_dial_room(env, room["name"])
+
+    if session is None:
+        print(
+            f"error: {error or 'dial failed before the call started'}",
+            file=sys.stderr,
+        )
+        return 1
+
+    write_recordings(scenario_dir, session)
+    echo_chunks, echo_suspected = measure_echo(session, script)
+    greeting_transcript: str | None = None
+    disclosed: bool | None = None
+    if not args.no_transcribe and env.get("DEEPGRAM_API_KEY"):
+        try:
+            greeting_transcript = mask_phones(transcribe_greeting(env, session))
+            disclosed = recording_disclosed(greeting_transcript)
+        except (
+            Failure,
+            RestError,
+            OSError,
+            ValueError,
+            KeyError,
+            TypeError,
+            IndexError,
+        ) as err:
+            print(
+                "warning: greeting transcription failed: "
+                + mask_phones(redact(str(err))),
+                file=sys.stderr,
+            )
+    call_duration = session.now()
+    if scenario == "greeting":
+        evaluate_greeting(session, result)
+    elif scenario == "turns":
+        evaluate_turns(session, result, script)
+    else:
+        evaluate_barge_in(session, result, script)
+    if error:
+        result.check("call_completed", False, "==", True, detail=error)
+
+    summary = {
+        "scenario": scenario,
+        "leg": "pstn",
+        "passed": result.passed,
+        "started_at": started_at,
+        "call_duration_s": round(call_duration, 2),
+        "room_name": None if room is None else room.get("name"),
+        "answered_t": None
+        if session.answered_t is None
+        else round(session.answered_t, 4),
+        "disclosure_t": None
+        if session.disclosure_t is None
+        else round(session.disclosure_t, 4),
+        "noise_floor_dbfs": session.noise_floor_dbfs,
+        "threshold_dbfs": session.threshold_dbfs,
+        "echo_chunks": echo_chunks,
+        "echo_suspected": echo_suspected,
+        "greeting_transcript": greeting_transcript,
+        "recording_disclosed": disclosed,
+        "parameters": {
+            "sample_rate_hz": RATE,
+            "chunk_ms": 20,
+            "energy_threshold_dbfs": session.threshold_dbfs,
+            "noise_floor_dbfs": session.noise_floor_dbfs,
+            "hangover_s": HANGOVER_S,
+            "reply_silence_s": REPLY_SILENCE_S,
+            "min_reply_speech_s": session.min_speech_s,
+            "time_axis": (
+                "seconds since session start; bot.wav and call.wav t=0 are "
+                "dialout_answered"
+            ),
+        },
+        "checks": result.checks,
+        "measurements": result.measurements,
+        "error": error,
+    }
+    if script.source is not None:
+        summary["lines"] = {
+            "source": script.source,
+            "turns": list(script.turns),
+            "barge": list(script.barge),
+        }
+    write_json(scenario_dir / "result.json", summary)
+    print(f"voice-verify dial: scenario={scenario} leg=pstn")
+    print_checks(result)
+    for key in (
+        "answered_t",
+        "disclosure_t",
+        "noise_floor_dbfs",
+        "threshold_dbfs",
+        "echo_chunks",
+        "echo_suspected",
+        "recording_disclosed",
+    ):
+        print(f"info  {key}: {summary[key]}")
+    if greeting_transcript:
+        print(f"info  greeting_transcript: {greeting_transcript}")
+    for key, value in result.measurements.items():
+        if key != "turns":
+            print(f"info  {key}: {value}")
+    for turn in result.measurements.get("turns", []):
+        print(f"info  turn {turn['line']!r}: gap {turn['gap_s']} s")
+    print(f"RESULT: {'PASS' if result.passed else 'FAIL'}  evidence: {scenario_dir}")
+    return 0 if result.passed else 1
+
+
 def cmd_join(args: argparse.Namespace, env: Env) -> int:
     _, run = load_live_run(args.run_dir, env)
     expires_at = datetime.strptime(run["room_expires_at"], TIME_FORMAT)
@@ -1580,6 +2389,32 @@ def build_parser() -> argparse.ArgumentParser:
     call.add_argument("--scenario", required=True, choices=SCENARIOS)
     call.set_defaults(func=cmd_call)
 
+    dial = sub.add_parser(
+        "dial", parents=[common], help="place a PSTN dial-out and measure it"
+    )
+    dial.add_argument("--to", required=True, help="NANP destination, +1XXXXXXXXXX")
+    dial.add_argument("--scenario", required=True, choices=DIAL_SCENARIOS)
+    dial.add_argument("--run-dir", required=True)
+    dial.add_argument(
+        "--caller-id",
+        help="Daily callerId UUID (omit to use the domain's purchased number)",
+    )
+    dial.add_argument(
+        "--rate-limit-file",
+        help="dial count file (default: ~/.local/state/voice-verify/dial-counts.json)",
+    )
+    dial.add_argument(
+        "--lines-file",
+        help='JSON {"turns": [str, ...], "barge": [str, str]} replacing the '
+        "default caller lines (the disclosure always plays first)",
+    )
+    dial.add_argument(
+        "--no-transcribe",
+        action="store_true",
+        help="do not transcribe the greeting",
+    )
+    dial.set_defaults(func=cmd_dial)
+
     join = sub.add_parser(
         "join", parents=[common], help="print a link for a human to join the room"
     )
@@ -1615,10 +2450,10 @@ def main() -> int:
     try:
         return args.func(args, Env(args.env_file))
     except UsageError as err:
-        print(f"error: {redact(str(err))}", file=sys.stderr)
+        print(f"error: {mask_phones(redact(str(err)))}", file=sys.stderr)
         return 2
     except (Failure, RestError) as err:
-        print(f"error: {redact(str(err))}", file=sys.stderr)
+        print(f"error: {mask_phones(redact(str(err)))}", file=sys.stderr)
         return 1
 
 

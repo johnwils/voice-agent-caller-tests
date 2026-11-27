@@ -33,7 +33,7 @@ Default config is **C** (Claude Haiku 5.5 with thinking off, local smart-turn v3
 - Human-voice testing was one call per config for A to D (7 to 9 turns each, bot-side logs only) and none on config E.
 - 40 turns per config compares these setups on one machine and is not enough to claim a p99.
 - Config E was tested only at reasoning effort `low` on the default tier, and asked for a calendar date after "Tuesday" in 8 of 8 calls while config A didn't.
-- Daily WebRTC only, no phone leg (PSTN or SIP).
+- None of the results above include a phone leg (PSTN or SIP). `voice-verify dial` adds one, see [Dial-out to a phone line](#dial-out-to-a-phone-line).
 - `supervise.py` only catches a process exit. A bot that freezes while staying alive gets past it and would need a heartbeat.
 
 ## Running locally
@@ -59,3 +59,28 @@ scripts/voice-verify cleanup --run-dir $R
 uv run summarize.py verify-evidence/<run-dir>
 uv run pytest
 ```
+
+## Dial-out to a phone line
+
+`scripts/voice-verify dial` calls a real phone number from a private Daily room and measures the call like a local one. Each call runs one scenario: `greeting`, `turns` or `barge-in`. It needs `DAILY_API_KEY` in `.env`. To transcribe the greeting, set `DEEPGRAM_API_KEY`. To skip it, pass `--no-transcribe`.
+
+```sh
+R=verify-evidence/$(date -u +%Y%m%dT%H%M%SZ)-dial
+scripts/voice-verify dial --to +1XXXXXXXXXX --scenario turns --run-dir $R
+scripts/voice-verify dial --to +1XXXXXXXXXX --scenario barge-in --run-dir $R --lines-file lines.json
+```
+
+- `--lines-file` reads JSON like `{"turns": ["Hi, I'd like to book."], "barge": ["a long question", "Wait, stop."]}`. It replaces the default caller lines. `turns` needs at least one line. `barge` needs two different lines.
+- `--caller-id` takes a Daily callerId UUID. Without it, Daily uses the domain's purchased number.
+- `--rate-limit-file` sets the call count file. The default is `~/.local/state/voice-verify/dial-counts.json`.
+- Evidence goes to `<run-dir>/<scenario>/`: `events.jsonl`, `result.json`, mono `bot.wav` and stereo `call.wav` (caller left, callee right). Phone numbers are masked as `***1234`.
+- Exit code 0 means every check passed. Code 1 means a check failed. Code 2 means a usage error.
+
+Safety rails:
+
+- **Disclosure first.** Before any scenario line, the caller plays a spoken notice that this is an automated, recorded test call. The same text prints to the terminal. Its reply is not counted as a turn.
+- **3 calls a day per number.** The count is per local day and is stored under the SHA-256 of the number, never the number. The command refuses a fourth call before it creates a room. A call that nobody answers still counts.
+- **`+1` only.** `--to` must be `+1` followed by ten digits, the first digit 2 to 9. Any other number fails before any room or call.
+- **Short calls.** The room is private and deleted after the call. The command waits 35 s for an answer and ends a call after 110 s.
+
+Phone lines add 20 to 60 ms noise blips. A bot speech segment counts as a reply only when it lasts at least 0.15 s (`MIN_REPLY_SPEECH_S`). `result.json` records the value as `parameters.min_reply_speech_s`. Local calls use no minimum.
